@@ -673,6 +673,26 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       }
     });
   };
+  // 打开目录时把当前章节滚到列表中间（不是停在顶部）：等一帧让 Solid
+  // 把列表渲染出来，再按当前章按钮的位置算 scrollTop。只滚列表本身
+  // （不用 scrollIntoView，它会连外层正文一起滚走）。目录后到（刚打开
+  // 时还没载完）时 toc() 变化会再跑一次。
+  let tocListRef: HTMLDivElement | undefined;
+  const centerTocOnCurrent = () => {
+    if (!showToc()) return;
+    const list = tocListRef;
+    if (!list) return;
+    const el = list.querySelector(".current") as HTMLElement | null;
+    if (!el) return;
+    const listRect = list.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    list.scrollTop += elRect.top - listRect.top - list.clientHeight / 2 + elRect.height / 2;
+  };
+  createEffect(() => {
+    if (!showToc()) return;
+    void toc().length; // 目录后到时也居中一次
+    requestAnimationFrame(centerTocOnCurrent);
+  });
   // 点按 vs 拖动选词：记录按下位置与是否移动过。点按（移动 <10px）切换
   // 顶栏/底栏，并清掉残留选区；拖动（移动大）是在选词，不切换。
   // 以前只看 window.getSelection() 是否为空：搜索跳转后残留选区会一直
@@ -910,7 +930,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
             <strong>目录</strong>
             <button onClick={() => setPanel(null)}>✕</button>
           </div>
-          <div class="toc-list">
+          <div class="toc-list" ref={tocListRef}>
             <For each={toc()}>
               {(c) => (
                 <button class={c.idx === idx() ? "current" : ""} onClick={() => { setPanel(null); void jumpToChapter(c.idx); }}>
