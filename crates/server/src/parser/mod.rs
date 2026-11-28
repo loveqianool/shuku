@@ -384,7 +384,7 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     // bodies use for their piece headings; the 目录 listing at the head of
     // the same file uses the bare "第01篇" form instead.
     Regex::new(
-        r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇]|第\d+[章卷回节集部篇]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇][】\]])",
+        r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]])",
     )
     .unwrap()
 });
@@ -394,19 +394,35 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
 static TOC_MARKER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*目\s*[录錄]\s*[:：]?\s*$").unwrap());
 
-/// Drop a leading table-of-contents block: a 目录 marker near the head of
-/// the file, followed by a dense run of chapter-heading lines (the listing).
+/// A decorative separator line (a short run made mostly of symbols, e.g.
+/// a row of ★ or ─): it ends a 目录 listing but is not story content.
+fn is_separator_line(line: &str) -> bool {
+    let t = line.trim();
+    let n = t.chars().count();
+    if n == 0 || n > 40 {
+        return false;
+    }
+    let sym = t.chars().filter(|c| !c.is_alphanumeric()).count();
+    sym * 2 > n
+}
+
+/// Find a leading table-of-contents block. Two shapes:
+/// A. A "目录" marker line near the head, followed by a dense run of
+///    chapter-heading lines (the listing).
+/// B. No marker — the file opens with a dense run of headings (>= 5), e.g.
+///    an anthology whose head lists "第一辑… / 番外…" with no 目录 header.
 /// A heading line counts as a listing entry only while the next non-blank
 /// line is also a heading; a heading followed by real content is a genuine
-/// chapter start and ends the block. Returns the (start, end) line range to
-/// drop, or None when there is no 目录 block. This keeps anthologies whose
-/// 目录 lists "第01篇…" while the body uses "【第一篇】…" (or repeats the
-/// same headings) from gaining one near-empty chapter per listing line.
-fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize)> {
+/// chapter start and ends the block. A heading followed by a separator line
+/// is the last listing entry (the separator ends the listing, not the entry).
+/// Returns (start, end, keep): the line range, and whether it holds listing
+/// entries at all — a bare marker with no listing after it is dropped
+/// instead of becoming an empty 目录 chapter.
+fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize, bool)> {
     // The 目录 belongs at the head of the file; don't scan the whole book.
     const SEARCH_LINES: usize = 200;
+    const MIN_HEADINGS: usize = 5;
     let limit = lines.len().min(SEARCH_LINES);
-    let marker = (0..limit).find(|&i| TOC_MARKER_RE.is_match(lines[i]))?;
     let next_nonblank = |mut j: usize| -> Option<usize> {
         while j < lines.len() {
             if !lines[j].trim().is_empty() {
@@ -416,35 +432,84 @@ fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize)> {
         }
         None
     };
-    let mut end = marker + 1;
-    while let Some(j) = next_nonblank(end) {
-        if !CHAPTER_RE.is_match(lines[j]) {
-            break;
+    // Consume a dense run of headings starting at `from` (a heading line
+    // itself). Returns (end, count): end is one past the last listing line,
+    // count is how many heading lines the run holds.
+    let consume_run = |from: usize| -> (usize, usize) {
+        let mut end = from;
+        let mut count = 0;
+        while let Some(j) = next_nonblank(end) {
+            if !CHAPTER_RE.is_match(lines[j]) {
+                break;
+            }
+            match next_nonblank(j + 1) {
+                Some(k) if CHAPTER_RE.is_match(lines[k]) => {
+                    end = j + 1;
+                    count += 1;
+                }
+                Some(k) if is_separator_line(lines[k]) => {
+                    // Last listing entry before a separator: include it.
+                    end = k;
+                    count += 1;
+                    break;
+                }
+                _ => break,
+            }
         }
-        match next_nonblank(j + 1) {
-            Some(k) if CHAPTER_RE.is_match(lines[k]) => end = j + 1,
-            _ => break,
-        }
+        (end, count)
+    };
+    // Case A: explicit 目录 marker.
+    if let Some(m) = (0..limit).find(|&i| TOC_MARKER_RE.is_match(lines[i])) {
+        let (end, count) = consume_run(m + 1);
+        return Some((m, end, count > 0));
     }
-    Some((marker, end))
+    // Case B: the file opens with a dense run of headings.
+    let first = (0..limit).find(|&i| CHAPTER_RE.is_match(lines[i]))?;
+    if first > 10 {
+        return None;
+    }
+    let (end, count) = consume_run(first);
+    if count < MIN_HEADINGS {
+        return None;
+    }
+    Some((first, end, true))
 }
 
 /// Split plain text into chapters. Lines matching the heading regex start a
 /// new chapter; leading text before the first heading becomes "前言".
-/// A leading 目录 listing is dropped first (see leading_toc_block).
+/// A leading 目录 listing becomes ONE "目录" chapter (its lines are the
+/// chapter text) instead of one near-empty chapter per listing line — and
+/// instead of being dropped outright. A bare 目录 marker with no listing
+/// after it is still just dropped (see leading_toc_block).
 pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut cur_title: Option<String> = None;
     let mut cur_lines: Vec<&str> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let toc_block = leading_toc_block(&lines);
-    for (idx, raw) in lines.iter().enumerate() {
-        if let Some((s, e)) = toc_block {
-            if idx >= s && idx < e {
+    let mut idx = 0;
+    while idx < lines.len() {
+        if let Some((s, e, keep)) = toc_block {
+            if idx == s {
+                if keep {
+                    if let Some(t) = cur_title.take() {
+                        chapters.push(Chapter { title: t, text: cur_lines.join("\n") });
+                        cur_lines.clear();
+                    } else if !cur_lines.is_empty() {
+                        chapters.push(Chapter { title: "前言".to_string(), text: cur_lines.join("\n") });
+                        cur_lines.clear();
+                    }
+                    cur_title = Some("目录".to_string());
+                    for line in &lines[s..e] {
+                        cur_lines.push(line);
+                    }
+                }
+                idx = e;
                 continue;
             }
         }
-        let line = *raw;
+        let line = lines[idx];
+        idx += 1;
         if let Some(m) = CHAPTER_RE.find(line) {
             let heading = m.as_str().trim().to_string();
             // Title: whole line when short, else just the heading marker.
@@ -747,17 +812,46 @@ mod tests {
     }
 
     #[test]
-    fn txt_leading_toc_listing_is_dropped() {
+    fn txt_leading_toc_listing_is_one_chapter() {
         // A file whose head lists "第01篇…" under a 目录 marker while the
-        // body uses "【第一篇】…": the listing must not become chapters —
-        // only the intro (前言) and the real body pieces remain.
+        // body uses "【第一篇】…": the listing becomes ONE "目录" chapter
+        // (readable, a single entry) — not one near-empty chapter per line,
+        // and not dropped outright.
         let text = "内容简介：\n写在前面。\n目录：\n第01篇：【春之祭】作者：甲\n第02篇：【再续前缘】作者：乙\n\n【第一篇】春之祭\n正文一。\n【第二篇】再续前缘\n正文二。\n";
         let chs = split_txt_chapters(text);
-        assert_eq!(chs.len(), 3, "titles: {:?}", chs.iter().map(|c| &c.title).collect::<Vec<_>>());
+        assert_eq!(chs.len(), 4, "titles: {:?}", chs.iter().map(|c| &c.title).collect::<Vec<_>>());
         assert_eq!(chs[0].title, "前言");
-        assert_eq!(chs[1].title, "【第一篇】春之祭");
-        assert!(chs[1].text.contains("正文一"));
-        assert_eq!(chs[2].title, "【第二篇】再续前缘");
+        assert_eq!(chs[1].title, "目录");
+        assert!(chs[1].text.contains("第01篇"), "目录 text: {:?}", chs[1].text);
+        assert!(chs[1].text.contains("第02篇"));
+        assert_eq!(chs[2].title, "【第一篇】春之祭");
+        assert!(chs[2].text.contains("正文一"));
+        assert_eq!(chs[3].title, "【第二篇】再续前缘");
+    }
+
+    #[test]
+    fn txt_leading_toc_no_marker_is_one_chapter() {
+        // No 目录 marker — the file opens with a dense run of "第X辑 /
+        // 番外" listing lines, a ★ separator, then the body volumes and
+        // chapters: the listing is one "目录" chapter, the body "第X辑"
+        // headings are real chapters.
+        let text = "第一辑：甲（1-2）作者：甲\n第二辑：乙（1-2）作者：乙\n番外：甲的番外\n番外：乙的番外\n第三辑：丙\n番外：丙的番外\n★★★★★★★★★★\n第一辑：甲（1-2）作者：甲\n第1章 开始\n正文一。\n第2章 继续\n正文二。\n第二辑：乙（1-2）作者：乙\n第1章 开始\n正文三。\n";
+        let chs = split_txt_chapters(text);
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["目录", "第一辑：甲（1-2）作者：甲", "第1章 开始", "第2章 继续", "第二辑：乙（1-2）作者：乙", "第1章 开始"], "titles: {titles:?}");
+        assert!(chs[0].text.contains("番外：甲的番外"));
+        assert!(chs[0].text.contains("第三辑：丙"));
+        assert!(chs[2].text.contains("正文一"));
+    }
+
+    #[test]
+    fn txt_ji_volume_headings() {
+        // "第X辑" is a volume heading, like 第X卷/部.
+        let chs = split_txt_chapters("第一辑 开始\n内容一。\n第二辑 继续\n内容二。\n");
+        assert_eq!(chs.len(), 2, "titles: {:?}", chs.iter().map(|c| &c.title).collect::<Vec<_>>());
+        assert_eq!(chs[0].title, "第一辑 开始");
+        assert!(chs[0].text.contains("内容一"));
+        assert_eq!(chs[1].title, "第二辑 继续");
     }
 
     #[test]
