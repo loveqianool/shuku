@@ -17,7 +17,11 @@ use tantivy::{doc, Index, IndexWriter, TantivyDocument, Term};
 use tantivy_jieba::JiebaTokenizer;
 use tracing::info;
 
-pub const INDEX_VERSION: i64 = 4;
+/// Bump when the chapter split changes: books with an older
+/// `index_version` are re-parsed (and re-chaptered) on the next scan.
+/// 5: txt splitter recognises bracketed headings ("【第一篇】…") and drops
+/// a leading 目录 listing, so anthologies re-split into their real pieces.
+pub const INDEX_VERSION: i64 = 5;
 
 /// Highlight `<b>` → `<em>` in a tantivy snippet (the frontend styles
 /// `<em>`; tantivy emits `<b>`).
