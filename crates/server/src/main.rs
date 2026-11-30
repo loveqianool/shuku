@@ -41,6 +41,35 @@ pub(crate) fn rw_write_or_poisoned<T>(m: &std::sync::RwLock<T>) -> std::sync::Rw
     m.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wait for a shutdown signal: Ctrl+C anywhere, SIGTERM on Unix.
+/// Installing a handler matters in the container, where the server runs
+/// as PID 1: the kernel only delivers to PID 1 signals with a handler
+/// installed, so a bare `axum::serve` never sees `podman stop`'s SIGTERM
+/// and has to be SIGKILLed after the 10 s timeout.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received, stopping");
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -144,6 +173,8 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&cfg.addr).await?;
     info!("shuku listening on {} (books: {}, data: {})", cfg.addr, cfg.books_dir.display(), cfg.data_dir.display());
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
     Ok(())
 }
