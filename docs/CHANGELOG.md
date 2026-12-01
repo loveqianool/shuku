@@ -1,5 +1,10 @@
 # CHANGELOG — shuku
 
+## 搜书名搜不到 guodong44 + 搜索历史下拉（2026-12-01）
+- Ye 报：搜 `guodong44` 搜不到。根因：查询先过拼音展开，`guodong44` 被切成 `guo dong44`（guo/dong 都是合法拼音音节），索引里存的却是完整 token `guodong44`，对不上；且 `guodong` 展开后按音节去拼音字段匹配，连章节标题里的“国/东”都算上，返回一堆不相关的书。
+- 修法：查询同时试字面形式和拼音展开形式（OR）。`guodong44` 字面命中书名里的 `作者：guodong44`；`xiuxian` 这类拼音仍走展开匹配。改动在 `parse_query_with_pinyin`，书库/全文/书内匹配三处共用。
+- 新功能：书名搜索框下拉显示最近 10 个搜索关键词（localStorage，`shuku.searchHistory`）。输入框聚焦时出现，边输边按当前输入过滤；点一项直接搜；回车、失焦、点开搜索结果时记一次；表头有“清除”。
+
 ## podman stop 要等 10 秒才强制杀掉（2026-11-30）
 - Ye 报：`podman stop shuku-shuku.d.test-1` 10 秒没停住，最后被 SIGKILL。根因两个加在一起：①代码里根本没接关停信号，`main.rs` 只有一句 `axum::serve(...).await`；②容器里 `/shuku` 就是 1 号进程，内核只给装了处理器的信号发给 1 号进程，没装处理器的 SIGTERM 直接被忽略。
 - 修法：`main.rs` 加 `shutdown_signal()`（Ctrl+C + Unix SIGTERM，tokio signal 装处理器），`axum::serve` 改 `with_graceful_shutdown(shutdown_signal())`，收到信号打日志、停接新请求、等在途请求走完再退出。数据不受影响（SQLite 事务会回滚，最多是当时在进行的请求被断掉）。本地验证已做完：`cargo check` 通过，`cargo test` 129 单元 + 2 端到端全绿；实测 SIGTERM：普通进程与 PID 命名空间里的 1 号进程（模拟容器）都打出 `shutdown signal received, stopping`、半秒内干净退出。待推，部署后拿 `podman stop` 再实测一次。

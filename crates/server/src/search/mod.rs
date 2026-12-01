@@ -289,6 +289,32 @@ pub fn expand_pinyin_query(q: &str) -> String {
     out
 }
 
+/// Parse a query so that BOTH the literal form and its pinyin expansion
+/// are tried (OR). A code/username like `guodong44` is valid pinyin when
+/// split (`guo dong`), so the expansion alone destroys the literal token
+/// the index holds and the search returns nothing; the literal form must
+/// also be tried. When the expansion does not change the query (already
+/// Chinese, or not valid pinyin), it is just the one parse. If the
+/// literal form fails to parse (query syntax chars), the expansion is
+/// still a valid query, so it is used alone.
+fn parse_query_with_pinyin(
+    parser: &QueryParser,
+    query_str: &str,
+) -> Result<Box<dyn tantivy::query::Query>> {
+    let expanded = expand_pinyin_query(query_str);
+    let base = parser.parse_query(&expanded)?;
+    if expanded == query_str {
+        return Ok(base);
+    }
+    match parser.parse_query(query_str) {
+        Ok(literal) => Ok(Box::new(BooleanQuery::new(vec![
+            (Occur::Should, base),
+            (Occur::Should, literal),
+        ]))),
+        Err(_) => Ok(base),
+    }
+}
+
 fn build_schema() -> Schema {
     let mut sb = Schema::builder();
     sb.add_u64_field("book_id", FAST | INDEXED | STORED);
@@ -613,9 +639,10 @@ impl SearchIndex {
         );
         parser.set_conjunction_by_default();
         // Segment typed pinyin into syllables before parsing, so
-        // `xiuxian` becomes `xiu xian` and matches the indexed field.
-        let expanded = expand_pinyin_query(query_str);
-        let base_query = parser.parse_query(&expanded)?;
+        // `xiuxian` becomes `xiu xian` and matches the indexed field —
+        // and try the literal form too, so a code like `guodong44`
+        // is not destroyed by the pinyin split (see parse_query_with_pinyin).
+        let base_query = parse_query_with_pinyin(&parser, query_str)?;
         // Scope filters inside tantivy (BooleanQuery) so totals stay correct.
         let mut clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = vec![(Occur::Must, base_query)];
         if let Some(src) = source {
@@ -742,8 +769,7 @@ impl SearchIndex {
             self.index.tokenizers().clone(),
         );
         parser.set_conjunction_by_default();
-        let expanded = expand_pinyin_query(query_str);
-        let query = parser.parse_query(&expanded)?;
+        let query = parse_query_with_pinyin(&parser, query_str)?;
         // Ask for more docs than the limit: several chapters of one book
         // can occupy the top slots, and we dedupe by book below.
         let top_docs = searcher.search(
@@ -796,8 +822,7 @@ impl SearchIndex {
             self.index.tokenizers().clone(),
         );
         parser.set_conjunction_by_default();
-        let expanded = expand_pinyin_query(query_str);
-        let base_query = parser.parse_query(&expanded)?;
+        let base_query = parse_query_with_pinyin(&parser, query_str)?;
         let query = BooleanQuery::new(vec![
             (Occur::Must, base_query),
             (
@@ -1053,6 +1078,20 @@ mod tests {
         let (hits, total) = idx.search("修仙", None, None, 10, 0).unwrap();
         assert_eq!(total, 2);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn search_book_ids_matches_literal_code() {
+        // A code/username embedded in the title, e.g. 作者：guodong44:
+        // the pinyin expansion alone splits it into `guo dong44`, which
+        // matches no indexed token, so the literal form must also be
+        // tried. Pinyin search itself must keep working.
+        let idx = SearchIndex::open_in_ram().unwrap();
+        idx.index_book(1, "【骚妻绿记】【更新至9章】作者：guodong44", "", "local", &[("第一章".into(), "内容".into())]).unwrap();
+        idx.index_book(2, "修仙传", "忘语", "local", &[("第一章".into(), "内容".into())]).unwrap();
+        assert_eq!(idx.search_book_ids("guodong44", 10).unwrap(), vec![1]);
+        assert_eq!(idx.search_book_ids("xiuxian", 10).unwrap(), vec![2]);
+        assert_eq!(idx.search_book_ids("wlcl", 10).unwrap(), Vec::<u64>::new());
     }
 
     #[test]

@@ -105,6 +105,48 @@ const Bookshelf: Component = () => {
   const [author, setAuthor] = createSignal("");
   const [tag, setTag] = createSignal("");
   const [sort, setSort] = createSignal("updated");
+  // 书名搜索历史：最近 10 个关键词（localStorage，key: shuku.searchHistory）。
+  // 输入框聚焦时下拉显示，点一项直接搜；回车 / 失焦 / 点开搜索结果时记一次。
+  const HISTORY_KEY = "shuku.searchHistory";
+  const HISTORY_MAX = 10;
+  const loadHistory = (): string[] => {
+    try {
+      const raw = localStorage.getItem(HISTORY_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr)
+        ? arr.filter((x): x is string => typeof x === "string").slice(0, HISTORY_MAX)
+        : [];
+    } catch {
+      return [];
+    }
+  };
+  const [history, setHistory] = createSignal<string[]>(loadHistory());
+  const [showHistory, setShowHistory] = createSignal(false);
+  const saveHistory = (term: string) => {
+    const t = term.trim();
+    if (!t) return;
+    const next = [t, ...history().filter((h) => h !== t)].slice(0, HISTORY_MAX);
+    setHistory(next);
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+    } catch {
+      // 存储满了或不可用时不影响搜索。
+    }
+  };
+  const clearHistory = () => {
+    setHistory([]);
+    try {
+      localStorage.removeItem(HISTORY_KEY);
+    } catch {
+      // ignore
+    }
+  };
+  // 按当前输入过滤历史（空输入时全列出来）；不区分大小写。
+  const filteredHistory = () => {
+    const needle = q().trim().toLowerCase();
+    if (!needle) return history();
+    return history().filter((h) => h.toLowerCase().includes(needle));
+  };
   // 防抖后的筛选值（250ms）：每敲一字就发请求太浪费，输入框即时回显，
   // 真正拉列表只跟防抖后的值。
   const [dq, setDq] = createSignal("");
@@ -221,7 +263,51 @@ const Bookshelf: Component = () => {
   return (
     <div>
       <div class="toolbar">
-        <input placeholder="书名关键词" value={q()} onInput={(e) => setQ(e.currentTarget.value)} />
+        <div class="search-box">
+          <input
+            placeholder="书名关键词"
+            value={q()}
+            onInput={(e) => setQ(e.currentTarget.value)}
+            onFocus={() => setShowHistory(true)}
+            onBlur={() => {
+              saveHistory(q());
+              // 延迟收起：让点历史项的 onMouseDown 先跑完（blur 比它先触发）。
+              setTimeout(() => setShowHistory(false), 150);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                saveHistory(q());
+                setShowHistory(false);
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                setShowHistory(false);
+              }
+            }}
+          />
+          <Show when={showHistory() && filteredHistory().length > 0}>
+            <div class="search-history">
+              <div class="search-history-head">
+                <span>最近搜索</span>
+                <button type="button" onClick={clearHistory}>清除</button>
+              </div>
+              <For each={filteredHistory()}>
+                {(h) => (
+                  <div
+                    class="search-history-item"
+                    onMouseDown={(e) => {
+                      // mousedown 在 blur 之前触发，点完直接搜，不等 blur。
+                      e.preventDefault();
+                      setQ(h);
+                      setShowHistory(false);
+                    }}
+                  >
+                    {h}
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
         <input placeholder="作者" value={author()} onInput={(e) => setAuthor(e.currentTarget.value)} />
         <input placeholder="标签" value={tag()} onInput={(e) => setTag(e.currentTarget.value)} />
         <select value={sort()} onChange={(e) => setSort(e.currentTarget.value)}>
@@ -256,7 +342,10 @@ const Bookshelf: Component = () => {
                 <div
                   class="vlist-item"
                   style={{ position: "absolute", top: "0", left: "0", width: "100%", transform: `translateY(${item.start}px)`, height: `${item.size}px`, display: "flex", gap: "8px", "align-items": "center" }}
-                  onClick={() => (location.hash = `#/read/${encodeURIComponent(book.id)}`)}
+                  onClick={() => {
+                    saveHistory(q());
+                    location.hash = `#/read/${encodeURIComponent(book.id)}`;
+                  }}
                 >
                   <Show when={book.cover_mime}>
                     <img src={`/api/books/${encodeURIComponent(book.id)}/cover`} alt="" style={{ height: "56px", width: "40px", "object-fit": "cover", "flex-shrink": "0" }} />
