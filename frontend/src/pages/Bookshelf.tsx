@@ -1,104 +1,8 @@
 import { createSignal, createEffect, onCleanup, onMount, For, Show, type Component } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import { api, type Book, type RecentBook } from "../lib/api";
+import { api, type Book } from "../lib/api";
 
 const PAGE_SIZE = 50;
-
-// 最近阅读的一行：左滑移除。Pointer Events 统一触摸/鼠标；
-// touch-action: pan-y（样式）让浏览器只接管竖向滚动，横向滑动交给这里。
-// 滑过 80px 松手即移除（先滑出动画，再调接口删进度并从列表去掉）；
-// 没滑够则回弹。一次横向滑动不会触发点开（suppressClick 挡住随后的 click）。
-function RecentRow(props: { book: RecentBook; onRemove: (id: string) => void }) {
-  const [offsetX, setOffsetX] = createSignal(0);
-  const [sliding, setSliding] = createSignal(false);
-  let rowEl: HTMLDivElement | undefined;
-  let startX = 0;
-  let startY = 0;
-  let tracking = false;
-  let isSwipe = false;
-  let suppressClick = false;
-
-  const onPointerDown = (e: PointerEvent) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    tracking = true;
-    isSwipe = false;
-    suppressClick = false;
-    startX = e.clientX;
-    startY = e.clientY;
-    setSliding(false);
-  };
-  const onPointerMove = (e: PointerEvent) => {
-    if (!tracking) return;
-    const dx = e.clientX - startX;
-    const dy = e.clientY - startY;
-    if (!isSwipe) {
-      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
-        // 竖向滚动：交给浏览器，停止跟手。
-        tracking = false;
-        return;
-      }
-      if (Math.abs(dx) > 12) {
-        isSwipe = true;
-        suppressClick = true;
-        try {
-          rowEl?.setPointerCapture(e.pointerId);
-        } catch {
-          /* 指针已释放 */
-        }
-      }
-    }
-    if (isSwipe) {
-      // 只允许向左，夹在 [-160, 0]。
-      setOffsetX(Math.min(0, Math.max(-160, dx)));
-    }
-  };
-  const finish = (remove: boolean) => {
-    tracking = false;
-    setSliding(true);
-    if (remove) {
-      setOffsetX(-(rowEl?.offsetWidth ?? 320));
-      window.setTimeout(() => props.onRemove(props.book.id), 200);
-    } else {
-      setOffsetX(0);
-    }
-  };
-  const onPointerUp = () => {
-    if (!tracking) return;
-    finish(isSwipe && offsetX() < -80);
-  };
-  const onPointerCancel = () => {
-    if (!tracking) return;
-    finish(false);
-  };
-  const onClick = () => {
-    if (suppressClick) {
-      suppressClick = false;
-      return;
-    }
-    location.hash = `#/read/${encodeURIComponent(props.book.id)}/${props.book.last_chapter_idx}`;
-  };
-
-  return (
-    <div class="recent-swipe">
-      <div class="recent-swipe-bg">移除</div>
-      <div
-        ref={rowEl}
-        class="recent-row recent-swipe-row"
-        classList={{ sliding: sliding() }}
-        style={{ transform: `translateX(${offsetX()}px)` }}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerCancel}
-        onClick={onClick}
-      >
-        <strong>{props.book.title}</strong>
-        <span class="muted"> {props.book.author ?? ""}</span>
-        <span class="muted"> · 第 {props.book.last_chapter_idx + 1} 章</span>
-      </div>
-    </div>
-  );
-}
 
 // 书库一行：左滑露出「重命名 / 删除」两个按钮（删除 = 从磁盘删文件）。
 // 滑过 60px 松手停在展开位，点行收起；没滑够回弹。
@@ -292,21 +196,7 @@ const Bookshelf: Component = () => {
   const [page, setPage] = createSignal(1);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
-  const [recent, setRecent] = createSignal<RecentBook[]>([]);
-  const [recentOpen, setRecentOpen] = createSignal(true);
   let parentRef: HTMLDivElement | undefined;
-
-  // 左滑移除：先从列表去掉（即时反馈），再调接口删进度；接口失败则
-  // 把该行加回去（避免列表与服务端不一致）。
-  const removeRecent = async (id: string) => {
-    const prev = recent();
-    setRecent(prev.filter((r) => r.id !== id));
-    try {
-      await api.deleteProgress(id);
-    } catch {
-      setRecent(prev);
-    }
-  };
 
   // 左滑删除：从磁盘删文件 + 删记录（确认后执行，不可恢复）。
   const deleteBookFile = async (book: Book) => {
@@ -315,7 +205,6 @@ const Bookshelf: Component = () => {
       await api.deleteBookFile(book.id);
       setBooks(books().filter((b) => b.id !== book.id));
       setTotal(Math.max(0, total() - 1));
-      setRecent(recent().filter((r) => r.id !== book.id));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -330,9 +219,6 @@ const Bookshelf: Component = () => {
       const res = await api.renameBook(book.id, name.trim());
       setBooks(
         books().map((b) => (b.id === book.id ? { ...b, title: res.title, path: res.path } : b)),
-      );
-      setRecent(
-        recent().map((r) => (r.id === book.id ? { ...r, title: res.title, path: res.path } : r)),
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -359,23 +245,6 @@ const Bookshelf: Component = () => {
       if (my === loadSeq) setLoading(false);
     }
   };
-
-  // 最近阅读：最近打开的 100 本书（打开书时阅读器会写进度），点开续读。
-  const loadRecent = async () => {
-    try {
-      const res = await api.recentBooks();
-      setRecent(res.items);
-    } catch {
-      // 没有最近阅读不影响书库列表。
-    }
-  };
-  onMount(() => {
-    void loadRecent();
-    // 刚从阅读器返回时，阅读器的退出保存可能比这次拉取晚到；
-    // 0.6 秒后再拉一次兜底，免得新读的书要整页刷新才出现。
-    const t = setTimeout(() => void loadRecent(), 600);
-    onCleanup(() => clearTimeout(t));
-  });
 
   // 筛选变化时回到第 1 页并滚回顶部（否则虚拟列表还停在旧的滚动位置，
   // 配合同步滞后的测量缓存会渲染到越界的旧索引）。
@@ -477,20 +346,6 @@ const Bookshelf: Component = () => {
           <option value="author">作者</option>
         </select>
       </div>
-      {/* 书名搜索时自动隐藏最近阅读（给搜索结果让地方）；清空搜索后恢复
-          （recentOpen 折叠状态保留）。只看书名输入，不看作者/标签。 */}
-      <Show when={recent().length > 0 && q().trim() === ""}>
-        <div class="card">
-          <h3 style={{ cursor: "pointer", margin: "0 0 8px" }} onClick={() => setRecentOpen(!recentOpen())}>
-            最近阅读 {recentOpen() ? "▾" : "▸"}
-          </h3>
-          <Show when={recentOpen()}>
-            <For each={recent()}>
-              {(r) => <RecentRow book={r} onRemove={removeRecent} />}
-            </For>
-          </Show>
-        </div>
-      </Show>
       <p class="muted">共 {total()} 本 · 虚拟滚动（长列表不渲染全部 DOM）</p>
       <Show when={error()}><p class="error">{error()}</p></Show>
       <div class="vlist" ref={parentRef} onScroll={onScroll}>

@@ -384,7 +384,7 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     // bodies use for their piece headings; the 目录 listing at the head of
     // the same file uses the bare "第01篇" form instead.
     Regex::new(
-        r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]])",
+                r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]]|0\d{2,3}(?:[^\d\s]|\s|$))",
     )
     .unwrap()
 });
@@ -512,6 +512,14 @@ pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
         idx += 1;
         if let Some(m) = CHAPTER_RE.find(line) {
             let heading = m.as_str().trim().to_string();
+            // Zero-padded numeric headings (001/002…) only count on a
+            // short line; a long line starting with digits is content.
+            let numeric = heading.chars().next().is_some_and(|c| c == '0')
+                && heading.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+            if numeric && line.trim().chars().count() >= 60 {
+                cur_lines.push(line);
+                continue;
+            }
             // Title: whole line when short, else just the heading marker.
             let title = if line.trim().chars().count() < 60 {
                 line.trim().to_string()
@@ -842,6 +850,19 @@ mod tests {
         assert!(chs[0].text.contains("番外：甲的番外"));
         assert!(chs[0].text.contains("第三辑：丙"));
         assert!(chs[2].text.contains("正文一"));
+    }
+
+    #[test]
+    fn splits_zero_padded_numeric_headings() {
+        let chs = split_txt_chapters(
+            "001假装废物丈夫\n正文一。\n001（改）假装废物丈夫\n正文二。\n002 用爱意调教\n正文三。\n",
+        );
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["001假装废物丈夫", "001（改）假装废物丈夫", "002 用爱意调教"]);
+        // A long content line starting with digits is not a heading.
+        let long = format!("001{}\n正文。", "长".repeat(80));
+        let chs = split_txt_chapters(&long);
+        assert_eq!(chs.len(), 1);
     }
 
     #[test]

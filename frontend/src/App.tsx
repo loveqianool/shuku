@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onMount, Show, type Component } from "solid-js";
 import { readerChrome } from "./lib/readerChrome";
 import Bookshelf from "./pages/Bookshelf";
+import Recent from "./pages/Recent";
 import SearchPage from "./pages/SearchPage";
 import SemanticSearch from "./pages/SemanticSearch";
 import Reader from "./pages/Reader";
@@ -13,7 +14,7 @@ import Tasks from "./pages/Tasks";
 import Download from "./pages/Download";
 
 export interface Route {
-  name: "books" | "search" | "semantic" | "read" | "sources" | "test" | "picker" | "tasks" | "duplicates" | "stats" | "download";
+  name: "books" | "recent" | "search" | "semantic" | "read" | "sources" | "test" | "picker" | "tasks" | "duplicates" | "stats" | "download";
   bookId?: string;
   chapterIdx?: number;
   sourceId?: string;
@@ -22,6 +23,7 @@ export interface Route {
 function parseHash(): Route {
   const h = location.hash.replace(/^#\/?/, "");
   const parts = h.split("/").filter(Boolean);
+  if (parts[0] === "recent") return { name: "recent" };
   if (parts[0] === "search") return { name: "search" };
   if (parts[0] === "semantic") return { name: "semantic" };
   if (parts[0] === "read" && parts[1]) {
@@ -95,6 +97,7 @@ const App: Component = () => {
       <Show when={route().name !== "read" || readerChrome()}>
       <nav class="nav" classList={{ "nav-overlay": route().name === "read" }}>
         <a href="#/" class={route().name === "books" ? "brand active" : "brand"}>📚 书库</a>
+        <a href="#/recent" class={route().name === "recent" ? "active" : ""}>最近阅读</a>
         <a href="#/search" class={route().name === "search" ? "active" : ""}>检索</a>
         <a href="#/semantic" class={route().name === "semantic" ? "active" : ""}>语义搜索</a>
         <a href="#/sources" class={route().name === "sources" || route().name === "test" ? "active" : ""}>书源</a>
@@ -112,6 +115,7 @@ const App: Component = () => {
         <div class="offline-note">离线状态：仅可查看已缓存的静态资源与最近阅读章节。</div>
       </Show>
       <Show when={route().name === "books"}><Bookshelf /></Show>
+      <Show when={route().name === "recent"}><Recent /></Show>
       <Show when={route().name === "search"}><SearchPage /></Show>
       <Show when={route().name === "semantic"}><SemanticSearch /></Show>
       <Show when={route().name === "read" && route().bookId}>
