@@ -53,14 +53,23 @@ pub fn extract_page(html: &str, base: &Url, spec: &ExtractSpec) -> Result<Extrac
     } else {
         generic_paragraphs(&doc, base)
     };
-    let paragraphs = clean_paragraphs(raw_paras);
+    let mut paragraphs = clean_paragraphs(raw_paras);
     if paragraphs.is_empty() {
         return Err(anyhow!(
             "no text extracted (selector/regex matched nothing, or page has no readable block)"
         ));
     }
-    let char_count = paragraphs.iter().map(|p| p.chars().count()).sum();
     let title = guess_title(&doc);
+    // The heading is written separately in the txt; drop a first
+    // paragraph that merely repeats it (h2 inside the content block).
+    if !title.is_empty() {
+        if let Some(first) = paragraphs.first() {
+            if first == &title {
+                paragraphs.remove(0);
+            }
+        }
+    }
+    let char_count = paragraphs.iter().map(|p| p.chars().count()).sum();
     Ok(ExtractedPage {
         title,
         paragraphs,
@@ -217,6 +226,32 @@ fn guess_title(doc: &Html) -> String {
 /// Sites like 1006sd wrap story lines mid-sentence with <br>; a line
 /// that does not end a sentence continues into the next one. Headings
 /// never merge in either direction.
+/// Collapse markup whitespace junk inside a paragraph (the tabs/newlines
+/// between HTML elements that the block walker accumulates): tabs and
+/// CRs become spaces, newlines vanish (CJK lines join cleanly), ASCII
+/// space runs collapse to one. Full-width spaces (paragraph indent in
+/// some novels) are preserved.
+fn normalize_ws(p: &str) -> String {
+    let mut out = String::with_capacity(p.len());
+    let mut last_space = false;
+    for c in p.chars() {
+        match c {
+            '\n' => {}
+            '\t' | '\r' | ' ' => {
+                if !last_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                last_space = true;
+            }
+            _ => {
+                out.push(c);
+                last_space = false;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
 pub fn clean_paragraphs(raw: Vec<String>) -> Vec<String> {
     const NAV_HINTS: &[&str] = &[
         "上一章",
@@ -233,7 +268,7 @@ pub fn clean_paragraphs(raw: Vec<String>) -> Vec<String> {
     ];
     let lines: Vec<String> = raw
         .into_iter()
-        .map(|p| p.trim().to_string())
+        .map(|p| normalize_ws(&p))
         .filter(|p| !p.is_empty())
         .filter(|p| !(p.chars().count() < 30 && NAV_HINTS.iter().any(|h| p.contains(h))))
         .collect();
