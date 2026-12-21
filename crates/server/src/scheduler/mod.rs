@@ -329,8 +329,11 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
     let spec = ExtractSpec { selector: job.selector.clone(), regex: job.regex.clone() }.normalized();
     // Fetch flat across all files (cache + rate limit shared), then
     // regroup in order.
-    let items: Vec<crate::download::DownloadItem> =
-        files.iter().flat_map(|f| f.items.iter().cloned()).collect();
+    let items: Vec<crate::download::DownloadItem> = files
+        .iter()
+        .flat_map(|f| f.normalized_sections())
+        .flat_map(|sec| sec.items)
+        .collect();
     let pixiv_cookie = sched
         .db
         .get_setting("pixiv_cookie")
@@ -352,26 +355,31 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
 
     let mut failures: Vec<String> = Vec::new();
     let mut ok_chars = 0usize;
-    // (filename, [(heading, paragraphs)]) per file group.
-    let mut groups: Vec<(String, Vec<(String, Vec<String>)>)> = Vec::with_capacity(files.len());
+    // (filename, [(subtitle, [(heading, paragraphs)])]) per file group.
+    let mut groups: Vec<(String, Vec<(String, Vec<(String, Vec<String>)>)>)> =
+        Vec::with_capacity(files.len());
     for file in &files {
-        let mut parts: Vec<(String, Vec<String>)> = Vec::with_capacity(file.items.len());
-        for item in &file.items {
-            match results.next().unwrap() {
-                Ok(fetched) => {
-                    let page = fetched.page;
-                    ok_chars += page.char_count;
-                    let title = if item.title.trim().is_empty() { page.title } else { item.title.trim().to_string() };
-                    parts.push((title, page.paragraphs));
-                }
-                Err(e) => {
-                    let title = if item.title.trim().is_empty() { item.url.clone() } else { item.title.trim().to_string() };
-                    failures.push(format!("{title}（{e}）"));
-                    parts.push((title, vec![format!("（本部分下载失败：{}）", item.url)]));
+        let mut sections: Vec<(String, Vec<(String, Vec<String>)>)> = Vec::new();
+        for section in file.normalized_sections() {
+            let mut parts: Vec<(String, Vec<String>)> = Vec::with_capacity(section.items.len());
+            for item in &section.items {
+                match results.next().unwrap() {
+                    Ok(fetched) => {
+                        let page = fetched.page;
+                        ok_chars += page.char_count;
+                        let title = if item.title.trim().is_empty() { page.title } else { item.title.trim().to_string() };
+                        parts.push((title, page.paragraphs));
+                    }
+                    Err(e) => {
+                        let title = if item.title.trim().is_empty() { item.url.clone() } else { item.title.trim().to_string() };
+                        failures.push(format!("{title}（{e}）"));
+                        parts.push((title, vec![format!("（本部分下载失败：{}）", item.url)]));
+                    }
                 }
             }
+            sections.push((section.subtitle.clone(), parts));
         }
-        groups.push((file.filename.clone(), parts));
+        groups.push((file.filename.clone(), sections));
     }
     if failures.len() == total {
         return Err(anyhow!("全部下载失败：{}", failures.join("；")));
@@ -382,14 +390,23 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
         std::fs::create_dir_all(&books_dir)
             .with_context(|| format!("create books dir {}", books_dir.display()))?;
         let mut names = Vec::new();
-        for (filename, parts) in &groups {
-            if parts.is_empty() {
+        for (filename, sections) in &groups {
+            if sections.iter().all(|(_, parts)| parts.is_empty()) {
                 continue;
             }
-            let fallback = parts.first().map(|(t, _)| t.clone()).unwrap_or_default();
+            let fallback = sections
+                .iter()
+                .find_map(|(subtitle, parts)| {
+                    if !subtitle.trim().is_empty() {
+                        Some(subtitle.clone())
+                    } else {
+                        parts.first().map(|(t, _)| t.clone())
+                    }
+                })
+                .unwrap_or_default();
             let name = sanitize_filename(if filename.trim().is_empty() { &fallback } else { filename });
             let path = unique_path(&books_dir, &name);
-            std::fs::write(&path, assemble_txt(parts))
+            std::fs::write(&path, assemble_txt(sections))
                 .with_context(|| format!("write {}", path.display()))?;
             names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
         }

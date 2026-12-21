@@ -327,23 +327,42 @@ pub fn unique_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf 
     dir.join(format!("{stem} ({ts}).txt"))
 }
 
-/// Assemble the merged txt: each part gets its title as a heading line
-/// (so the library chapter splitter can re-split it), paragraphs one
-/// per line, blank line between parts.
-pub fn assemble_txt(parts: &[(String, Vec<String>)]) -> String {
+/// Assemble the merged txt from sections: a section's subtitle (when
+/// set) is written as its own heading line, then each chapter gets
+/// its title as a heading line (so the library chapter splitter can
+/// re-split it), paragraphs one per line, blank line between parts.
+pub fn assemble_txt(sections: &[(String, Vec<(String, Vec<String>)>)]) -> String {
     let mut out = String::new();
-    for (i, (title, paras)) in parts.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let title = title.trim();
-        if !title.is_empty() {
-            out.push_str(title);
+    let mut first = true;
+    for (subtitle, parts) in sections {
+        let subtitle = subtitle.trim();
+        // A subtitle heading already ends with a blank line, so the
+        // first chapter under it needs no extra separator.
+        let mut after_subtitle = false;
+        if !subtitle.is_empty() {
+            if !first {
+                out.push('\n');
+            }
+            out.push_str(subtitle);
             out.push_str("\n\n");
+            first = false;
+            after_subtitle = true;
         }
-        for p in paras {
-            out.push_str(p);
-            out.push('\n');
+        for (title, paras) in parts {
+            if !first && !after_subtitle {
+                out.push('\n');
+            }
+            first = false;
+            after_subtitle = false;
+            let title = title.trim();
+            if !title.is_empty() {
+                out.push_str(title);
+                out.push_str("\n\n");
+            }
+            for p in paras {
+                out.push_str(p);
+                out.push('\n');
+            }
         }
     }
     if !out.ends_with('\n') {
@@ -375,13 +394,45 @@ pub struct DownloadItem {
     pub pixiv: Option<crate::pixiv::PixivItem>,
 }
 
-/// One output file in a download job: chapters (items) in order,
+/// One subtitle section inside a file: an optional subtitle heading
+/// over its chapters (e.g. one volume of a tetralogy merged into a
+/// single file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadSection {
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub items: Vec<DownloadItem>,
+}
+
+/// One output file in a download job: subtitle sections of chapters,
 /// written under `filename` (always .txt; sanitized at write time).
+/// The flat `items` shape (no sections) is one unnamed section.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadFile {
     #[serde(default)]
     pub filename: String,
+    #[serde(default)]
     pub items: Vec<DownloadItem>,
+    #[serde(default)]
+    pub sections: Vec<DownloadSection>,
+}
+
+impl DownloadFile {
+    pub fn normalized_sections(&self) -> Vec<DownloadSection> {
+        if !self.sections.is_empty() {
+            return self.sections.clone();
+        }
+        vec![DownloadSection { subtitle: String::new(), items: self.items.clone() }]
+    }
+
+    pub fn item_count(&self) -> usize {
+        if !self.sections.is_empty() {
+            self.sections.iter().map(|s| s.items.len()).sum()
+        } else {
+            self.items.len()
+        }
+    }
 }
 
 /// A queued download, grouped by output file: level 1 is the file,
@@ -415,17 +466,25 @@ impl DownloadJob {
             return self.files.clone();
         }
         if self.merge {
-            return vec![DownloadFile { filename: self.filename.clone(), items: self.items.clone() }];
+            return vec![DownloadFile {
+                filename: self.filename.clone(),
+                items: self.items.clone(),
+                sections: Vec::new(),
+            }];
         }
         self.items
             .iter()
-            .map(|i| DownloadFile { filename: i.title.clone(), items: vec![i.clone()] })
+            .map(|i| DownloadFile {
+                filename: i.title.clone(),
+                items: vec![i.clone()],
+                sections: Vec::new(),
+            })
             .collect()
     }
 
     pub fn total_items(&self) -> usize {
         if !self.files.is_empty() {
-            self.files.iter().map(|f| f.items.len()).sum()
+            self.files.iter().map(|f| f.item_count()).sum()
         } else {
             self.items.len()
         }
@@ -687,12 +746,21 @@ mod tests {
     fn assemble_and_clean() {
         let txt = assemble_txt(&[
             (
-                "第一章 开始".into(),
-                vec!["正文一。".into(), "正文二。".into()],
+                "第一部".into(),
+                vec![(
+                    "第一章 开始".into(),
+                    vec!["正文一。".into(), "正文二。".into()],
+                )],
             ),
-            ("第二章 继续".into(), vec!["正文三。".into()]),
+            (
+                "第二部".into(),
+                vec![("第二章 继续".into(), vec!["正文三。".into()])],
+            ),
         ]);
-        assert!(txt.starts_with("第一章 开始\n\n正文一。\n正文二。\n\n第二章 继续\n\n正文三。\n"));
+        assert_eq!(
+            txt,
+            "第一部\n\n第一章 开始\n\n正文一。\n正文二。\n\n第二部\n\n第二章 继续\n\n正文三。\n"
+        );
         // Nav lines dropped; line breaks preserved as-is.
         let cleaned = clean_paragraphs(vec![
             "第一章 开始".into(),

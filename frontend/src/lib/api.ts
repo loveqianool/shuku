@@ -340,6 +340,17 @@ export interface DownloadPreviewItem {
   script: string;
   checked: boolean;
   pixiv: PixivItemRef | null;
+  pages: DownloadPreviewPage[];
+}
+
+export interface DownloadPreviewPage {
+  label: string;
+  char_count: number;
+  snippet: string;
+  paragraphs: string[];
+  script: string;
+  checked: boolean;
+  pixiv: PixivItemRef | null;
 }
 
 export interface DownloadPreviewGroup {
@@ -350,7 +361,10 @@ export interface DownloadPreviewGroup {
 export interface DownloadJobReq {
   files: {
     filename: string;
-    items: { url: string; title: string; pixiv?: PixivItemRef | null }[];
+    sections: {
+      subtitle: string;
+      items: { url: string; title: string; pixiv?: PixivItemRef | null }[];
+    }[];
   }[];
   selector?: string;
   regex?: string;

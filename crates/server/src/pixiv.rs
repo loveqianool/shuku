@@ -28,7 +28,23 @@ pub struct PixivItem {
     pub page: Option<usize>,
 }
 
-/// One preview row, shared by web and Pixiv preview results.
+/// Level 4 of the preview: one [newpage] page inside a chapter
+/// (e.g. traditional page 1 / simplified page 2), checkable alone.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewPage {
+    /// "第2页·简体" style label.
+    pub label: String,
+    pub char_count: usize,
+    pub snippet: String,
+    pub paragraphs: Vec<String>,
+    pub script: String,
+    pub checked: bool,
+    pub pixiv: Option<PixivItem>,
+}
+
+/// One preview row (a chapter), shared by web and Pixiv results.
+/// Multi-page Pixiv chapters carry `pages`; single-page chapters
+/// carry their text directly in `paragraphs`.
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewRow {
     pub url: String,
@@ -44,6 +60,7 @@ pub struct PreviewRow {
     pub script: String,
     pub checked: bool,
     pub pixiv: Option<PixivItem>,
+    pub pages: Vec<PreviewPage>,
 }
 
 impl PreviewRow {
@@ -61,11 +78,13 @@ impl PreviewRow {
             script: String::new(),
             checked: false,
             pixiv: None,
+            pages: Vec::new(),
         }
     }
 }
 
-/// One output file in the preview: level 1 name, level 2 chapter rows.
+/// One output file in the preview: level 1 name, chapter rows under it
+/// (the subtitle level is added by the user in the UI).
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewGroup {
     pub name: String,
@@ -296,41 +315,69 @@ pub fn detect_script(text: &str) -> &'static str {
     }
 }
 
-fn novel_rows(novel: &NovelData, page_hint: Option<usize>) -> Vec<PreviewRow> {
+fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
     let pages = content_pages(novel);
     let multi = pages.len() > 1;
-    pages
-        .into_iter()
-        .enumerate()
-        .map(|(i, paras)| {
-            let text: String = paras.concat();
-            let script = detect_script(&text).to_string();
-            let char_count = paras.iter().map(|p| p.chars().count()).sum();
-            let title = if multi {
-                if script.is_empty() {
-                    format!("{}（第{}页）", novel.title, i + 1)
+    let mut total = 0usize;
+    let page_rows: Vec<PreviewPage> = if multi {
+        pages
+            .iter()
+            .enumerate()
+            .map(|(i, paras)| {
+                let text: String = paras.concat();
+                let script = detect_script(&text).to_string();
+                let char_count = paras.iter().map(|p| p.chars().count()).sum();
+                total += char_count;
+                let label = if script.is_empty() {
+                    format!("第{}页", i + 1)
                 } else {
-                    format!("{}（第{}页·{}）", novel.title, i + 1, script)
+                    format!("第{}页·{}", i + 1, script)
+                };
+                PreviewPage {
+                    label,
+                    char_count,
+                    snippet: crate::download::snippet(paras),
+                    paragraphs: paras.clone(),
+                    script,
+                    checked: page_hint.map(|h| h == i).unwrap_or(true),
+                    pixiv: Some(PixivItem { novel_id: novel.id.clone(), page: Some(i) }),
                 }
-            } else {
-                novel.title.clone()
-            };
-            PreviewRow {
-                url: format!("https://www.pixiv.net/novel/show.php?id={}#{}", novel.id, i + 1),
-                ok: true,
-                title,
-                author: novel.user_name.clone(),
-                char_count,
-                snippet: crate::download::snippet(&paras),
-                paragraphs: paras,
-                cached: false,
-                error: String::new(),
-                script,
-                checked: page_hint.map(|h| h == i).unwrap_or(true),
-                pixiv: Some(PixivItem { novel_id: novel.id.clone(), page: Some(i) }),
-            }
-        })
-        .collect()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (paragraphs, char_count, script) = if multi {
+        (Vec::new(), total, String::new())
+    } else {
+        let paras = pages.into_iter().next().unwrap_or_default();
+        let text: String = paras.concat();
+        let script = detect_script(&text).to_string();
+        let char_count = paras.iter().map(|p| p.chars().count()).sum();
+        (paras, char_count, script)
+    };
+    PreviewRow {
+        url: format!("https://www.pixiv.net/novel/show.php?id={}", novel.id),
+        ok: true,
+        title: novel.title.clone(),
+        author: novel.user_name.clone(),
+        char_count,
+        snippet: if multi {
+            format!("共 {} 页", page_rows.len())
+        } else {
+            crate::download::snippet(&paragraphs)
+        },
+        paragraphs,
+        cached: false,
+        error: String::new(),
+        script,
+        checked: true,
+        pixiv: Some(PixivItem {
+            novel_id: novel.id.clone(),
+            page: if multi { None } else { Some(0) },
+        }),
+        pages: page_rows,
+    }
 }
 
 const SERIES_CONTENT_LIMIT: usize = 60;
@@ -350,7 +397,7 @@ pub async fn resolve(
                 .series_title
                 .clone()
                 .unwrap_or_else(|| novel.title.clone());
-            Ok(vec![PreviewGroup { name, rows: novel_rows(&novel, *page_hint) }])
+            Ok(vec![PreviewGroup { name, rows: vec![novel_row(&novel, *page_hint)] }])
         }
         PixivRef::Series { id } => resolve_series(engine, cookie, id).await,
         PixivRef::User { id } => resolve_user(engine, cookie, id).await,
@@ -412,6 +459,7 @@ async fn resolve_series(
                 script: String::new(),
                 checked: true,
                 pixiv: Some(PixivItem { novel_id: cid, page: None }),
+                pages: Vec::new(),
             })
             .collect();
         return Ok(vec![PreviewGroup { name, rows }]);
@@ -430,7 +478,7 @@ async fn resolve_series(
         }
         for ((cid, title), h) in chunk.iter().zip(handles) {
             match h.await {
-                Ok(Ok(novel)) => rows.extend(novel_rows(&novel, None)),
+                Ok(Ok(novel)) => rows.push(novel_row(&novel, None)),
                 Ok(Err(e)) => {
                     let mut row = PreviewRow::failed(
                         &format!("https://www.pixiv.net/novel/show.php?id={cid}"),
@@ -512,22 +560,53 @@ async fn resolve_user(
             m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
         )
     });
+    // Fetch chapter contents (pages + full text in preview) unless
+    // the author has too many novels; then metadata rows only.
+    let fetch_content = sorted.len() <= SERIES_CONTENT_LIMIT;
+    let mut fetched: HashMap<String, PreviewRow> = HashMap::new();
+    if fetch_content {
+        let ids: Vec<String> = sorted
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(|x| x.to_string()))
+            .collect();
+        for chunk in ids.chunks(4) {
+            let mut handles = Vec::new();
+            for cid in chunk {
+                let engine = engine.clone();
+                let cookie = cookie.to_string();
+                let cid = cid.clone();
+                handles.push(tokio::spawn(async move {
+                    let r = fetch_novel(&engine, &cookie, &cid).await;
+                    (cid, r)
+                }));
+            }
+            for h in handles {
+                if let Ok((cid, Ok(novel))) = h.await {
+                    fetched.insert(cid, novel_row(&novel, None));
+                }
+            }
+        }
+    }
     for m in sorted {
         let nid = m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
         let title = m.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
-        let row = PreviewRow {
-            url: format!("https://www.pixiv.net/novel/show.php?id={nid}"),
-            ok: true,
-            title: title.clone(),
-            author: author.clone(),
-            char_count: m.get("textCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
-            snippet: "作者页预览：下载时抓取正文".to_string(),
-            paragraphs: Vec::new(),
-            cached: false,
-            error: String::new(),
-            script: String::new(),
-            checked: true,
-            pixiv: Some(PixivItem { novel_id: nid, page: None }),
+        let row = match fetched.remove(&nid) {
+            Some(row) => row,
+            None => PreviewRow {
+                url: format!("https://www.pixiv.net/novel/show.php?id={nid}"),
+                ok: true,
+                title: title.clone(),
+                author: author.clone(),
+                char_count: m.get("textCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
+                snippet: "作者作品太多：下载时抓取正文".to_string(),
+                paragraphs: Vec::new(),
+                cached: false,
+                error: String::new(),
+                script: String::new(),
+                checked: true,
+                pixiv: Some(PixivItem { novel_id: nid, page: None }),
+                pages: Vec::new(),
+            },
         };
         match m.get("seriesId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             Some(sid) => {

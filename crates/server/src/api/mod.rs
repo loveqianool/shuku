@@ -906,6 +906,7 @@ async fn download_preview(
                     script: String::new(),
                     checked: true,
                     pixiv: None,
+                    pages: Vec::new(),
                 },
                 Err(e) => PreviewRow::failed(url, e.to_string()),
             })
@@ -925,11 +926,7 @@ async fn download_preview(
     for g in &mut groups {
         g.rows.retain(|r| match &r.pixiv {
             Some(px) => {
-                let key = format!(
-                    "{}:{}",
-                    px.novel_id,
-                    px.page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
-                );
+                let key = px.novel_id.clone();
                 if seen.insert(key) {
                     true
                 } else {
