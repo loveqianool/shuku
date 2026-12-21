@@ -49,6 +49,16 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
 .search-history-head button { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 12px; padding: 0; }
 .search-history-item { padding: 8px 10px; cursor: pointer; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .search-history-item:hover { background: var(--surface2); }
+/* 解析下载页 */
+.download-links { width: 100%; box-sizing: border-box; resize: vertical; }
+.download-merge { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.download-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.download-row:last-of-type { border-bottom: none; }
+.download-row-main { flex: 1; min-width: 0; }
+.download-title { width: 100%; box-sizing: border-box; }
+.download-url { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download-snippet { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.download-row-btns { display: flex; gap: 4px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 10px; }
 .card h3 { margin: 0 0 4px; font-size: 16px; }
 .muted { color: var(--muted); font-size: 13px; }

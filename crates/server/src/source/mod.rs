@@ -1330,7 +1330,7 @@ fn chapter_hit_from_json(item: &Value, rule: &Value, base: &Url, page_url: &str,
     Ok(Some(finish_chapter_hit(name.trim(), &url, is_volume, is_vip, is_pay, index, rule, base, page_url, js_lib, js_out)?))
 }
 
-fn paragraphs_in_block(el: scraper::ElementRef, base: &Url) -> Vec<Paragraph> {
+pub(crate) fn paragraphs_in_block(el: scraper::ElementRef, base: &Url) -> Vec<Paragraph> {
     let mut out: Vec<Paragraph> = Vec::new();
     let mut buf = String::new();
     let flush = |buf: &mut String, out: &mut Vec<Paragraph>| {
@@ -1992,6 +1992,50 @@ impl Engine {
         const MAX_PICKER_BODY: usize = 2_000_000;
         if body.len() > MAX_PICKER_BODY {
             return Err(anyhow!("page too large ({} bytes); picker supports up to 2 MB", body.len()));
+        }
+        Ok((status, body))
+    }
+
+    /// Fetch one arbitrary URL for the download feature: same pool /
+    /// rate limit / breaker / charset decode as source fetches, no
+    /// caching, no login. `headers` carries per-site extras (e.g. a
+    /// Cookie header for login-gated sites). Bodies over 8 MB are
+    /// refused (a novel chapter page is never that big; a wrong URL
+    /// pointing at a file dump should fail loudly, not fill memory).
+    pub async fn fetch_url(
+        &self,
+        url: &str,
+        headers: Option<&HashMap<String, String>>,
+    ) -> Result<(u16, String)> {
+        let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
+        if base.scheme() != "http" && base.scheme() != "https" {
+            return Err(anyhow!("url must be http(s): {url:?}"));
+        }
+        let mut raw = serde_json::json!({
+            "bookSourceUrl": base.origin().ascii_serialization(),
+            "bookSourceName": "download",
+        });
+        if let Some(h) = headers {
+            raw["header"] = serde_json::Value::String(serde_json::to_string(h)?);
+        }
+        let source = SourceDef::from_raw(&raw);
+        // Direct spec, not parse_request_rule: a pasted URL is literal,
+        // never a template (`{key}` / `,{...}` in it must stay untouched).
+        let spec = RequestSpec {
+            url: url.to_string(),
+            method: "GET".into(),
+            body: None,
+            headers: Vec::new(),
+            charset: None,
+        };
+        let mut logs = Vec::new();
+        let t0 = std::time::Instant::now();
+        let (status, body) = self
+            .fetch_spec(&source, &spec, CacheKind::Search, true, &mut logs, t0, false)
+            .await?;
+        const MAX_DOWNLOAD_BODY: usize = 8_000_000;
+        if body.len() > MAX_DOWNLOAD_BODY {
+            return Err(anyhow!("page too large ({} bytes); download supports up to 8 MB", body.len()));
         }
         Ok((status, body))
     }

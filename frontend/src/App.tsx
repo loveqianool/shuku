@@ -10,9 +10,10 @@ import Stats from "./pages/Stats";
 import SourceTest from "./pages/SourceTest";
 import Picker from "./pages/Picker";
 import Tasks from "./pages/Tasks";
+import Download from "./pages/Download";
 
 export interface Route {
-  name: "books" | "search" | "semantic" | "read" | "sources" | "test" | "picker" | "tasks" | "duplicates" | "stats";
+  name: "books" | "search" | "semantic" | "read" | "sources" | "test" | "picker" | "tasks" | "duplicates" | "stats" | "download";
   bookId?: string;
   chapterIdx?: number;
   sourceId?: string;
@@ -36,6 +37,7 @@ function parseHash(): Route {
   if (parts[0] === "duplicates") return { name: "duplicates" };
   if (parts[0] === "stats") return { name: "stats" };
   if (parts[0] === "tasks") return { name: "tasks" };
+  if (parts[0] === "download") return { name: "download" };
   return { name: "books" };
 }
 
@@ -99,6 +101,7 @@ const App: Component = () => {
         <a href="#/picker" class={route().name === "picker" ? "active" : ""}>规则拾取</a>
         <a href="#/duplicates" class={route().name === "duplicates" ? "active" : ""}>去重</a>
         <a href="#/stats" class={route().name === "stats" ? "active" : ""}>统计</a>
+        <a href="#/download" class={route().name === "download" ? "active" : ""}>下载</a>
         <a href="#/tasks" class={route().name === "tasks" ? "active" : ""}>任务</a>
         <button class="theme-toggle" onClick={() => applyTheme(!dark())}>
           {dark() ? "☀️ 浅色" : "🌙 深色"}
@@ -122,6 +125,7 @@ const App: Component = () => {
         <Picker sourceId={route().sourceId} />
       </Show>
       <Show when={route().name === "tasks"}><Tasks /></Show>
+      <Show when={route().name === "download"}><Download /></Show>
       <Show when={route().name === "duplicates"}><Duplicates /></Show>
       <Show when={route().name === "stats"}><Stats /></Show>
     </div>

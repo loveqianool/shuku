@@ -108,6 +108,7 @@ const Tasks: Component = () => {
           <div class="card">
             <p><strong>{t.id}</strong> <span class="badge">{t.type ?? ""}</span> <span class="badge">{t.status ?? ""}</span></p>
             <p class="muted">{t.path ?? t.book_url ?? ""}</p>
+            <Show when={t.result}><p class="muted">{t.result}</p></Show>
             <Show when={t.error}><p class="error">{t.error}</p></Show>
             <div class="row">
               <button onClick={() => act(() => api.retryTask(t.id), "已重试")}>重试</button>

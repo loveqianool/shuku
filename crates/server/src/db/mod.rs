@@ -175,6 +175,8 @@ pub struct TaskRow {
     pub error: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Success summary (e.g. "scan done: 3 new/updated"); empty until done.
+    pub result: String,
 }
 
 impl Database {
@@ -283,6 +285,8 @@ impl Database {
                     ("sources", "health_error", "TEXT NOT NULL DEFAULT ''"),
                     ("sources", "subscription_url", "TEXT NOT NULL DEFAULT ''"),
                     ("sources", "subscription_updated_at", "INTEGER NOT NULL DEFAULT 0"),
+                    ("scan_tasks", "result", "TEXT NOT NULL DEFAULT ''"),
+                    ("crawl_tasks", "result", "TEXT NOT NULL DEFAULT ''"),
                 ] {
                     let exists: bool = c
                         .query_row(
@@ -1177,7 +1181,7 @@ impl Database {
         self.call_db(move |c| {
                 let row: Option<TaskRow> = c
                     .query_row(
-                        &format!("SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at FROM {table} WHERE status IN ('pending','failed') AND next_retry_at<=?1 ORDER BY created_at ASC LIMIT 1"),
+                        &format!("SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at,result FROM {table} WHERE status IN ('pending','failed') AND next_retry_at<=?1 ORDER BY created_at ASC LIMIT 1"),
                         params![now],
                         row_task,
                     )
@@ -1200,14 +1204,16 @@ impl Database {
             .await
     }
 
-    pub async fn finish_task(&self, table: &str, id: &str, ok: bool, error: &str) -> Result<()> {
-        let (table, id, error) = (table.to_string(), id.to_string(), error.to_string());
+    /// Finish a task: on success `msg` is the human summary stored in
+    /// `result` (shown in the tasks UI); on failure it is the error.
+    pub async fn finish_task(&self, table: &str, id: &str, ok: bool, msg: &str) -> Result<()> {
+        let (table, id, msg) = (table.to_string(), id.to_string(), msg.to_string());
         let now = chrono::Utc::now().timestamp();
         self.call_db(move |c| {
                 if ok {
                     c.execute(
-                        &format!("UPDATE {table} SET status='done', error='', updated_at=?1 WHERE id=?2"),
-                        params![now, id],
+                        &format!("UPDATE {table} SET status='done', error='', result=?1, updated_at=?2 WHERE id=?3"),
+                        params![msg, now, id],
                     )?;
                 } else {
                     // A missing row has no attempts (backoff 60s); a real
@@ -1220,7 +1226,7 @@ impl Database {
                     let backoff = 60 * 2_i64.pow(attempts.min(6) as u32);
                     c.execute(
                         &format!("UPDATE {table} SET status='failed', attempts=attempts+1, next_retry_at=?1, error=?2, updated_at=?3 WHERE id=?4"),
-                        params![now + backoff, error, now, id],
+                        params![now + backoff, msg, now, id],
                     )?;
                 }
                 Ok(())
@@ -1267,7 +1273,7 @@ impl Database {
                     |r| r.get(0),
                 )?;
                 let mut stmt = c.prepare(&format!(
-                    "SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at FROM {table} {where_sql} ORDER BY created_at DESC LIMIT {limit} OFFSET {offset}"
+                    "SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at,result FROM {table} {where_sql} ORDER BY created_at DESC LIMIT {limit} OFFSET {offset}"
                 ))?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(args.iter()), row_task)?
@@ -1298,7 +1304,7 @@ impl Database {
                     |r| r.get(0),
                 )?;
                 let mut stmt = c.prepare(&format!(
-                    "SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at FROM (SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at FROM scan_tasks {where_sql} UNION ALL SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at FROM crawl_tasks {where_sql}) ORDER BY created_at DESC LIMIT {limit} OFFSET {offset}"
+                    "SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at,result FROM (SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at,result FROM scan_tasks {where_sql} UNION ALL SELECT id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at,result FROM crawl_tasks {where_sql}) ORDER BY created_at DESC LIMIT {limit} OFFSET {offset}"
                 ))?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(args.iter()), row_task)?
@@ -1712,6 +1718,7 @@ fn row_task(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
         error: r.get(6)?,
         created_at: r.get(7)?,
         updated_at: r.get(8)?,
+        result: r.get(9)?,
     })
 }
 

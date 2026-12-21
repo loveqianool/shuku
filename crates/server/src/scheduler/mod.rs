@@ -218,7 +218,7 @@ async fn run_task_worker(
         match res {
             Ok(msg) => {
                 info!(task_id = %task.id, "{msg}");
-                let _ = sched.db.finish_task(table, &task.id, true, "").await;
+                let _ = sched.db.finish_task(table, &task.id, true, &msg).await;
             }
             Err(e) => {
                 error!(task_id = %task.id, "{label} task failed: {e}");
@@ -312,8 +312,101 @@ async fn fetch_toc_chapters(engine: &Engine, source: &SourceDef, url: &str) -> R
     Ok(chapters)
 }
 
+/// Link download job: fetch+extract every item, write txt file(s)
+/// into the books dir (never overwriting), enqueue a scan per file so
+/// the book appears in the library. Partial failures keep their slot
+/// as a placeholder section in the merged file and are named in the
+/// task result; only an all-failed job fails the task (retryable).
+async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -> Result<String> {
+    use crate::download::{assemble_txt, fetch_many, sanitize_filename, unique_path, DownloadJob, ExtractSpec};
+    let job: DownloadJob = serde_json::from_value(payload.clone())
+        .map_err(|e| anyhow!("bad download payload: {e}"))?;
+    if job.items.is_empty() {
+        return Err(anyhow!("download job has no items"));
+    }
+    let spec = ExtractSpec { selector: job.selector.clone(), regex: job.regex.clone() }.normalized();
+    let urls: Vec<String> = job.items.iter().map(|i| i.url.clone()).collect();
+    let results = fetch_many(sched.engine.clone(), urls, spec).await;
+
+    // (heading, paragraphs) per item, in order; failures keep a slot.
+    let mut parts: Vec<(String, Vec<String>)> = Vec::with_capacity(job.items.len());
+    let mut failures: Vec<String> = Vec::new();
+    let mut ok_chars = 0usize;
+    for (item, res) in job.items.iter().zip(results) {
+        match res {
+            Ok(page) => {
+                ok_chars += page.char_count;
+                let title = if item.title.trim().is_empty() { page.title } else { item.title.trim().to_string() };
+                parts.push((title, page.paragraphs));
+            }
+            Err(e) => {
+                let title = if item.title.trim().is_empty() { item.url.clone() } else { item.title.trim().to_string() };
+                failures.push(format!("{title}（{e}）"));
+                parts.push((title, vec![format!("（本部分下载失败：{}）", item.url)]));
+            }
+        }
+    }
+    if failures.len() == job.items.len() {
+        return Err(anyhow!("全部下载失败：{}", failures.join("；")));
+    }
+
+    let books_dir = sched.books_dir.clone();
+    let merge = job.merge;
+    let filename = job.filename.clone();
+    let written: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        std::fs::create_dir_all(&books_dir)
+            .with_context(|| format!("create books dir {}", books_dir.display()))?;
+        let mut names = Vec::new();
+        if merge {
+            let fallback = parts.first().map(|(t, _)| t.clone()).unwrap_or_default();
+            let name = sanitize_filename(if filename.trim().is_empty() { &fallback } else { &filename });
+            let path = unique_path(&books_dir, &name);
+            std::fs::write(&path, assemble_txt(&parts))
+                .with_context(|| format!("write {}", path.display()))?;
+            names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        } else {
+            for (title, paras) in &parts {
+                // Skip placeholder-only parts in separate mode: a file
+                // containing only a failure note is noise, not a book.
+                if paras.len() == 1 && paras[0].starts_with("（本部分下载失败") {
+                    continue;
+                }
+                let name = sanitize_filename(title);
+                let path = unique_path(&books_dir, &name);
+                std::fs::write(&path, assemble_txt(&[(title.clone(), paras.clone())]))
+                    .with_context(|| format!("write {}", path.display()))?;
+                names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            }
+        }
+        Ok(names)
+    })
+    .await
+    .map_err(|e| anyhow!("download write task failed: {e}"))??;
+
+    for name in &written {
+        let path = sched.books_dir.join(name);
+        let scan_payload = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
+        if let Err(e) = sched.db.enqueue_task("scan_tasks", "scan", &scan_payload).await {
+            warn!(target: "crawl", "download: enqueue scan for {name} failed: {e}");
+        }
+    }
+    let ok_count = job.items.len() - failures.len();
+    let mut summary = format!(
+        "下载完成：{}（{ok_count}/{} 部分，{ok_chars} 字）",
+        written.join("、"),
+        job.items.len()
+    );
+    if !failures.is_empty() {
+        summary.push_str(&format!("；失败：{}", failures.join("；")));
+    }
+    Ok(summary)
+}
+
 async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -> Result<String> {
     let payload: serde_json::Value = serde_json::from_str(&task.payload)?;
+    if task.r#type == "download" {
+        return process_download(sched, &payload).await;
+    }
     if task.r#type == "check_update" {
         let book_id = payload.get("book_id").and_then(|v| v.as_str()).unwrap_or("");
         if book_id.is_empty() {

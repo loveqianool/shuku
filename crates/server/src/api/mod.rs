@@ -202,6 +202,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sources/{id}/health-check", post(trigger_health_check))
         .route("/api/sources/subscribe", post(subscribe_sources))
         .route("/api/picker/fetch", post(picker_fetch))
+        .route("/api/download/preview", post(download_preview))
+        .route("/api/download", post(download_create))
         .route("/api/books/{id}/progress", get(get_progress).put(put_progress).delete(delete_progress))
         .route("/api/books/{id}/reading-time", post(add_reading_time))
         .route("/api/stats", get(reading_stats))
@@ -813,6 +815,80 @@ async fn picker_fetch(State(s): State<AppState>, Json(req): Json<PickerFetchReq>
         .fetch_picker(&req.url, req.keyword.as_deref().unwrap_or(""), req.headers.as_ref())
         .await?;
     Ok(Json(json!({ "ok": true, "status": status, "body": body, "elapsed_ms": t0.elapsed().as_millis() })))
+}
+
+// ---------------------------------------------------------------------------
+// Link download （解析下载）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadPreviewReq {
+    pub urls: Vec<String>,
+    pub selector: Option<String>,
+    pub regex: Option<String>,
+}
+
+/// Preview pasted links: fetch+extract each, report title/size/
+/// snippet per link so the user confirms the chapter list before any
+/// file is written. Extraction failures are per-item, not whole-request.
+async fn download_preview(
+    State(s): State<AppState>,
+    Json(req): Json<DownloadPreviewReq>,
+) -> ApiResult<Json<Value>> {
+    let urls: Vec<String> = req
+        .urls
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if urls.is_empty() || urls.len() > 50 {
+        return Err(ApiError::bad_request("urls must contain 1..=50 links"));
+    }
+    for u in &urls {
+        match url::Url::parse(u) {
+            Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {}
+            _ => return Err(ApiError::bad_request(format!("invalid url: {u}"))),
+        }
+    }
+    let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
+    let results = crate::download::fetch_many(s.engine.clone(), urls.clone(), spec).await;
+    let items: Vec<Value> = urls
+        .iter()
+        .zip(results)
+        .map(|(url, res)| match res {
+            Ok(page) => json!({
+                "url": url, "ok": true, "title": page.title,
+                "char_count": page.char_count,
+                "snippet": crate::download::snippet(&page.paragraphs),
+                "error": "",
+            }),
+            Err(e) => json!({
+                "url": url, "ok": false, "title": "",
+                "char_count": 0, "snippet": "", "error": e.to_string(),
+            }),
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// Queue a download job (crawl queue, type `download`): the worker
+/// fetches, writes txt file(s) into the books dir and enqueues scans.
+async fn download_create(
+    State(s): State<AppState>,
+    Json(job): Json<crate::download::DownloadJob>,
+) -> ApiResult<Json<Value>> {
+    if job.items.is_empty() || job.items.len() > 50 {
+        return Err(ApiError::bad_request("items must contain 1..=50 links"));
+    }
+    for item in &job.items {
+        match url::Url::parse(item.url.trim()) {
+            Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {}
+            _ => return Err(ApiError::bad_request(format!("invalid url: {}", item.url))),
+        }
+    }
+    let payload = serde_json::to_string(&job)?;
+    let id = s.db.enqueue_task("crawl_tasks", "download", &payload).await?;
+    Ok(Json(json!({ "id": id, "status": "pending" })))
 }
 
 // ---------------------------------------------------------------------------

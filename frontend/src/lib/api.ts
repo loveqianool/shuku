@@ -129,6 +129,7 @@ export interface TaskItem {
   source_id?: string;
   book_url?: string;
   error?: string;
+  result?: string;
   created_at?: string;
   updated_at?: string;
   [k: string]: unknown;
@@ -300,4 +301,30 @@ export const api = {
   resumeTask: (id: string) => req<void>(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: "POST" }),
   rebuildIndex: (pause_crawl: boolean) =>
     req<{ ok?: boolean }>(`/api/tasks/rebuild-index`, { method: "POST", body: JSON.stringify({ pause_crawl }) }),
+  // 解析下载：预览先抓取提取（多链接可能慢，给足超时），确认后入队下载。
+  downloadPreview: (urls: string[], selector?: string, regex?: string) =>
+    req<{ items: DownloadPreviewItem[] }>("/api/download/preview", {
+      method: "POST",
+      body: JSON.stringify({ urls, selector: selector || undefined, regex: regex || undefined }),
+      signal: AbortSignal.timeout(120000),
+    }),
+  downloadCreate: (job: DownloadJobReq) =>
+    req<TaskItem>("/api/download", { method: "POST", body: JSON.stringify(job) }),
 };
+
+export interface DownloadPreviewItem {
+  url: string;
+  ok: boolean;
+  title: string;
+  char_count: number;
+  snippet: string;
+  error: string;
+}
+
+export interface DownloadJobReq {
+  items: { url: string; title: string }[];
+  selector?: string;
+  regex?: string;
+  filename: string;
+  merge: boolean;
+}

@@ -64,8 +64,12 @@
 - `GET/POST/DELETE /api/books/:id/bookmarks` `{chapter_idx, offset, note?}`
 - `GET/POST/DELETE /api/books/:id/tags`；`GET /api/tags`
 
+## 解析下载
+- `POST /api/download/preview` `{urls[], selector?, regex?}` — 逐链接抓取提取，返回 `{items:[{url, ok, title, char_count, snippet, error}]}`；选择器为书源规则语法（CSS 链/XPath/@regex:），正则取第 1 捕获组，都空则自动识别正文块；urls 1..=50
+- `POST /api/download` `{items:[{url, title}], selector?, regex?, filename, merge}` — 入队 crawl 任务 `download`：抓取后写 txt 到书库目录（重名自动加序号、不覆盖）并触发扫描；`merge:true` 合并一个文件，`false` 每项一个文件；部分失败保留占位段并在任务 `result` 点名，全部失败任务才失败
+
 ## 任务
-- `GET /api/tasks?type=scan|crawl&status=` — 两套队列分别查
+- `GET /api/tasks?type=scan|crawl&status=` — 两套队列分别查；任务含 `result` 成功摘要与 `error` 失败原因
 - `POST /api/tasks/scan` `{path?}` — 触发增量扫描；`POST /api/tasks/crawl` `{source_id, book_url}` — 入队爬取
 - `POST /api/tasks/:id/retry` / `POST /api/tasks/:id/pause` / `POST /api/tasks/:id/resume`
 - `POST /api/tasks/rebuild-index` — 重建 tantivy 索引（期间可暂停爬虫：`{pause_crawl:true}`）；默认增量（只重索引 `index_version` 低于当前 schema 的书），`{full:true}` 全量重建（清索引、全部重索引）
