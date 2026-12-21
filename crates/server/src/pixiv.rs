@@ -120,7 +120,31 @@ fn headers(cookie: &str) -> HashMap<String, String> {
     h
 }
 
+/// Pixiv requests are serialized at one per 1.5s, no burst: the
+/// generic engine bucket (2/s, burst 5) is too fast for a logged-in
+/// account downloading whole series — that invites rate-limit bans.
+/// Cache hits never reach here, so re-preview/re-download stay fast.
+const PIXIV_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+async fn throttle() {
+    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let wait = {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let slot = match *next {
+            Some(t) if t > now => t,
+            _ => now,
+        };
+        *next = Some(slot + PIXIV_MIN_INTERVAL);
+        slot.duration_since(now)
+    };
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
+    }
+}
+
 async fn api_get(engine: &Engine, cookie: &str, path: &str) -> Result<Value> {
+    throttle().await;
     let url = format!("https://www.pixiv.net{path}");
     let (status, body) = engine.fetch_url(&url, Some(&headers(cookie))).await?;
     if status == 401 || status == 403 {
