@@ -373,7 +373,6 @@ const Download: Component = () => {
           <button disabled={busy() !== "" || selectedCount() === 0} onClick={download}>
             {busy() === "download" ? "下载中…" : `下载到书库（${selectedCount()} 章）`}
           </button>
-          <a href="#/">去书库看看</a>
         </div>
       </Show>
     </div>
