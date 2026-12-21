@@ -438,10 +438,24 @@ pub struct DownloadItem {
     pub title: String,
 }
 
-/// A queued download: fetch every item, then write one merged txt
-/// (`merge`) or one txt per item into the books dir.
+/// One output file in a download job: chapters (items) in order,
+/// written under `filename` (always .txt; sanitized at write time).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadFile {
+    #[serde(default)]
+    pub filename: String,
+    pub items: Vec<DownloadItem>,
+}
+
+/// A queued download, grouped by output file: level 1 is the file,
+/// level 2 the chapter titles inside it. The legacy flat shape
+/// (`items` + `filename` + `merge`) is still accepted so old queued
+/// tasks retry cleanly; `normalized_files` folds it into `files`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadJob {
+    #[serde(default)]
+    pub files: Vec<DownloadFile>,
+    #[serde(default)]
     pub items: Vec<DownloadItem>,
     #[serde(default)]
     pub selector: Option<String>,
@@ -455,6 +469,30 @@ pub struct DownloadJob {
 
 fn default_true() -> bool {
     true
+}
+
+impl DownloadJob {
+    /// The effective file grouping, whatever shape the job arrived in.
+    pub fn normalized_files(&self) -> Vec<DownloadFile> {
+        if !self.files.is_empty() {
+            return self.files.clone();
+        }
+        if self.merge {
+            return vec![DownloadFile { filename: self.filename.clone(), items: self.items.clone() }];
+        }
+        self.items
+            .iter()
+            .map(|i| DownloadFile { filename: i.title.clone(), items: vec![i.clone()] })
+            .collect()
+    }
+
+    pub fn total_items(&self) -> usize {
+        if !self.files.is_empty() {
+            self.files.iter().map(|f| f.items.len()).sum()
+        } else {
+            self.items.len()
+        }
+    }
 }
 
 /// One fetched+extracted page; `cached` says it came from the

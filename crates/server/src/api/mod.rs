@@ -881,10 +881,12 @@ async fn download_create(
     State(s): State<AppState>,
     Json(job): Json<crate::download::DownloadJob>,
 ) -> ApiResult<Json<Value>> {
-    if job.items.is_empty() || job.items.len() > 50 {
-        return Err(ApiError::bad_request("items must contain 1..=50 links"));
+    let total = job.total_items();
+    if total == 0 || total > 50 {
+        return Err(ApiError::bad_request("download must contain 1..=50 links"));
     }
-    for item in &job.items {
+    let files = job.normalized_files();
+    for item in files.iter().flat_map(|f| f.items.iter()) {
         match url::Url::parse(item.url.trim()) {
             Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {}
             _ => return Err(ApiError::bad_request(format!("invalid url: {}", item.url))),

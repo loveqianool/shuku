@@ -1,9 +1,10 @@
 import { createSignal, For, onCleanup, Show, type Component } from "solid-js";
 import { api, type DownloadPreviewItem } from "../lib/api";
 
-// 解析下载：贴链接（可多个）→ 预览章节列表（勾选/排序/改标题）→
-// 确认后入队下载，txt 落进书库目录并自动扫描。选择器/正则都留空时
-// 后端自动识别正文块；选择器支持书源规则语法（CSS 链/XPath/@regex:）。
+// 解析下载：贴链接（可多个）→ 预览成两级结构：一级是文件
+// （文件名.txt），二级是文件里的章节标题。章节用十字把手拖动，
+// 可在文件内排序、也可拖到另一个文件（作者多本书一次下多本）。
+// 选择器/正则都留空时后端自动识别正文；选择器支持书源规则语法。
 
 interface Row extends DownloadPreviewItem {
   checked: boolean;
@@ -11,16 +12,30 @@ interface Row extends DownloadPreviewItem {
   expanded: boolean;
 }
 
+interface FileGroup {
+  key: number;
+  name: string;
+  rows: Row[];
+}
+
+interface DragState {
+  fromFile: number;
+  fromRow: number;
+  overFile: number;
+  overIdx: number; // insertion index within overFile
+}
+
+let nextKey = 1;
+
 const Download: Component = () => {
   const [links, setLinks] = createSignal("");
   const [selector, setSelector] = createSignal("");
   const [regex, setRegex] = createSignal("");
-  const [filename, setFilename] = createSignal("");
-  const [merge, setMerge] = createSignal(true);
-  const [rows, setRows] = createSignal<Row[]>([]);
+  const [files, setFiles] = createSignal<FileGroup[]>([]);
   const [busy, setBusy] = createSignal<"" | "preview" | "download">("");
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
+  const [drag, setDrag] = createSignal<DragState | null>(null);
   let pollTimer: number | undefined;
   onCleanup(() => window.clearInterval(pollTimer));
 
@@ -41,14 +56,19 @@ const Download: Component = () => {
     setBusy("preview");
     try {
       const res = await api.downloadPreview(urls, selector().trim(), regex().trim());
-      setRows(res.items.map((i) => ({ ...i, checked: i.ok, editTitle: i.title, expanded: false })));
+      const rows = res.items.map((i) => ({
+        ...i,
+        checked: i.ok,
+        editTitle: i.title,
+        expanded: false,
+      }));
       const first = res.items.find((i) => i.ok && i.title);
-      if (first && !filename().trim()) setFilename(first.title);
+      setFiles([{ key: nextKey++, name: first?.title ?? "", rows }]);
       const failed = res.items.filter((i) => !i.ok).length;
       setMessage(
         failed > 0
           ? `预览完成，${failed} 个链接提取失败（可改选择器/正则后重新预览）。`
-          : "预览完成，确认顺序和文件名后点下载。",
+          : "预览完成：改文件名、拖动章节分组，确认后点下载。",
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -57,15 +77,81 @@ const Download: Component = () => {
     }
   };
 
-  const patchRow = (idx: number, patch: Partial<Row>) =>
-    setRows(rows().map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  const patchFile = (fi: number, patch: Partial<FileGroup>) =>
+    setFiles(files().map((f, i) => (i === fi ? { ...f, ...patch } : f)));
 
-  const move = (idx: number, dir: -1 | 1) => {
-    const list = [...rows()];
-    const j = idx + dir;
-    if (j < 0 || j >= list.length) return;
-    [list[idx], list[j]] = [list[j], list[idx]];
-    setRows(list);
+  const patchRow = (fi: number, ri: number, patch: Partial<Row>) =>
+    setFiles(
+      files().map((f, i) =>
+        i === fi
+          ? { ...f, rows: f.rows.map((r, j) => (j === ri ? { ...r, ...patch } : r)) }
+          : f,
+      ),
+    );
+
+  const removeRow = (fi: number, ri: number) =>
+    setFiles(
+      files().map((f, i) =>
+        i === fi ? { ...f, rows: f.rows.filter((_, j) => j !== ri) } : f,
+      ),
+    );
+
+  const addFile = () => setFiles([...files(), { key: nextKey++, name: "", rows: [] }]);
+
+  const removeFile = (fi: number) => setFiles(files().filter((_, i) => i !== fi));
+
+  // --- drag chapters by the cross handle (pointer events, touch ok) ---
+  const dropTarget = (clientY: number): { overFile: number; overIdx: number } => {
+    const containers = document.querySelectorAll<HTMLElement>("[data-dl-file]");
+    let bestFile = 0;
+    let bestDist = Infinity;
+    containers.forEach((el, fi) => {
+      const r = el.getBoundingClientRect();
+      const dist = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestFile = fi;
+      }
+    });
+    const container = containers[bestFile];
+    let overIdx = 0;
+    if (container) {
+      container.querySelectorAll<HTMLElement>("[data-dl-row]").forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (clientY > r.top + r.height / 2) overIdx += 1;
+      });
+    }
+    return { overFile: bestFile, overIdx };
+  };
+
+  const startDrag = (e: PointerEvent, fi: number, ri: number) => {
+    e.preventDefault();
+    setDrag({ fromFile: fi, fromRow: ri, overFile: fi, overIdx: ri });
+    const onMove = (ev: PointerEvent) => {
+      const d = drag();
+      if (!d) return;
+      if (ev.clientY < 80) window.scrollBy(0, -12);
+      else if (ev.clientY > window.innerHeight - 80) window.scrollBy(0, 12);
+      setDrag({ ...d, ...dropTarget(ev.clientY) });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const d = drag();
+      setDrag(null);
+      if (!d) return;
+      const groups = files().map((f) => ({ ...f, rows: [...f.rows] }));
+      const [moved] = groups[d.fromFile].rows.splice(d.fromRow, 1);
+      if (!moved) return;
+      let insertAt = d.overIdx;
+      // Removing from the same file shifts later insertion points.
+      if (d.overFile === d.fromFile && d.fromRow < insertAt) insertAt -= 1;
+      insertAt = Math.max(0, Math.min(insertAt, groups[d.overFile].rows.length));
+      groups[d.overFile].rows.splice(insertAt, 0, moved);
+      setFiles(groups);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   };
 
   const pollTask = (id: string) => {
@@ -97,21 +183,26 @@ const Download: Component = () => {
   };
 
   const download = async () => {
-    const selected = rows().filter((r) => r.checked);
+    const groups = files()
+      .map((f) => ({
+        filename: f.name.trim(),
+        items: f.rows
+          .filter((r) => r.checked)
+          .map((r) => ({ url: r.url, title: r.editTitle.trim() })),
+      }))
+      .filter((f) => f.items.length > 0);
     setError("");
     setMessage("");
-    if (selected.length === 0) {
-      setError("先预览并勾选要下载的部分。");
+    if (groups.length === 0) {
+      setError("先预览并勾选要下载的章节。");
       return;
     }
     setBusy("download");
     try {
       const task = await api.downloadCreate({
-        items: selected.map((r) => ({ url: r.url, title: r.editTitle.trim() })),
+        files: groups,
         selector: selector().trim() || undefined,
         regex: regex().trim() || undefined,
-        filename: filename().trim(),
-        merge: merge(),
       });
       setMessage("已入队下载…");
       pollTask(task.id);
@@ -121,9 +212,15 @@ const Download: Component = () => {
     }
   };
 
-  const selectedCount = () => rows().filter((r) => r.checked).length;
+  const selectedCount = () =>
+    files().reduce((n, f) => n + f.rows.filter((r) => r.checked).length, 0);
   const selectedChars = () =>
-    rows().filter((r) => r.checked).reduce((n, r) => n + r.char_count, 0);
+    files().reduce(
+      (n, f) => n + f.rows.filter((r) => r.checked).reduce((m, r) => m + r.char_count, 0),
+      0,
+    );
+  const fileChars = (f: FileGroup) =>
+    f.rows.filter((r) => r.checked).reduce((n, r) => n + r.char_count, 0);
 
   return (
     <div>
@@ -132,7 +229,7 @@ const Download: Component = () => {
         <textarea
           class="download-links"
           rows={5}
-          placeholder={"贴小说链接，一行一个，可多个（按顺序合并）。\n如 https://www.1006sd.com/article.php?id=2093"}
+          placeholder={"贴小说链接，一行一个，可多个。\n如 https://www.1006sd.com/article.php?id=2093"}
           value={links()}
           onInput={(e) => setLinks(e.currentTarget.value)}
         />
@@ -147,28 +244,13 @@ const Download: Component = () => {
             value={regex()}
             onInput={(e) => setRegex(e.currentTarget.value)}
           />
-        </div>
-        <p class="muted">
-          选择器和正则都留空则自动识别正文。选择器支持书源规则语法（CSS 链 / XPath / @regex:）。
-        </p>
-        <div class="toolbar">
-          <input
-            placeholder="保存文件名（如 苏雨的丝恋人生 1-2 作者：Allen.txt）"
-            value={filename()}
-            onInput={(e) => setFilename(e.currentTarget.value)}
-          />
-          <label class="download-merge">
-            <input
-              type="checkbox"
-              checked={merge()}
-              onChange={(e) => setMerge(e.currentTarget.checked)}
-            />
-            合并成一个文件
-          </label>
           <button disabled={busy() !== ""} onClick={preview}>
             {busy() === "preview" ? "预览中…" : "预览"}
           </button>
         </div>
+        <p class="muted">
+          选择器和正则都留空则自动识别正文。选择器支持书源规则语法（CSS 链 / XPath / @regex:）。
+        </p>
       </div>
 
       <Show when={error()}>
@@ -178,58 +260,120 @@ const Download: Component = () => {
         <p class="muted">{message()}</p>
       </Show>
 
-      <Show when={rows().length > 0}>
-        <div class="card">
-          <p class="muted">
-            共 {rows().length} 部分，已勾 {selectedCount()} 部分、约 {selectedChars()} 字。
-            标题可改（写进 txt 作章节标题），顺序可调。
-          </p>
-          <For each={rows()}>
-            {(r, i) => (
-              <div class="download-row">
+      <Show when={files().length > 0}>
+        <p class="muted">
+          共 {files().length} 个文件，已勾 {selectedCount()} 章、约 {selectedChars()} 字。
+          按住 ✥ 拖动章节排序或移到另一个文件；点内容片段看全文。
+        </p>
+        <For each={files()}>
+          {(file, fi) => (
+            <div class="card download-file" data-dl-file>
+              <div class="download-file-head">
+                <span class="download-file-icon">📄</span>
                 <input
-                  type="checkbox"
-                  checked={r.checked}
-                  onChange={(e) => patchRow(i(), { checked: e.currentTarget.checked })}
+                  class="download-filename"
+                  placeholder="文件名（如 苏雨的丝恋人生 1-2 作者：Allen）"
+                  value={file.name}
+                  onInput={(e) => patchFile(fi(), { name: e.currentTarget.value })}
                 />
-                <div class="download-row-main">
-                  <input
-                    class="download-title"
-                    value={r.editTitle}
-                    placeholder="（无标题）"
-                    onInput={(e) => patchRow(i(), { editTitle: e.currentTarget.value })}
-                  />
-                  <div class="muted download-url">{r.url}</div>
-                  <Show when={r.ok} fallback={<div class="error">{r.error}</div>}>
-                    <div
-                      class="muted download-snippet"
-                      title="点击看本章全文"
-                      onClick={() => patchRow(i(), { expanded: !r.expanded })}
-                    >
-                      {r.char_count} 字{r.cached ? " · 缓存" : ""} · {r.snippet}
-                      <span class="download-expand">{r.expanded ? "（收起）" : "（点击看全文）"}</span>
-                    </div>
-                    <Show when={r.expanded}>
-                      <div class="download-content">
-                        <For each={r.paragraphs}>{(para) => <p>{para}</p>}</For>
-                      </div>
-                    </Show>
-                  </Show>
-                </div>
-                <div class="download-row-btns">
-                  <button onClick={() => move(i(), -1)}>↑</button>
-                  <button onClick={() => move(i(), 1)}>↓</button>
-                  <button onClick={() => setRows(rows().filter((_, j) => j !== i()))}>✕</button>
-                </div>
+                <span class="muted">.txt</span>
+                <span class="muted download-file-meta">
+                  {file.rows.filter((r) => r.checked).length} 章 · {fileChars(file)} 字
+                </span>
+                <button
+                  disabled={file.rows.length > 0}
+                  title={file.rows.length > 0 ? "先把章节拖走或删掉" : "删掉这个空文件"}
+                  onClick={() => removeFile(fi())}
+                >
+                  ✕
+                </button>
               </div>
-            )}
-          </For>
-          <div class="row" style={{ "margin-top": "10px" }}>
-            <button disabled={busy() !== "" || selectedCount() === 0} onClick={download}>
-              {busy() === "download" ? "下载中…" : `下载到书库（${selectedCount()} 部分）`}
-            </button>
-            <a href="#/">去书库看看</a>
-          </div>
+              <Show when={file.rows.length === 0}>
+                <p class="muted download-empty">把章节拖到这里</p>
+              </Show>
+              <For each={file.rows}>
+                {(r, ri) => (
+                  <>
+                    <Show
+                      when={
+                        drag() && drag()!.overFile === fi() && drag()!.overIdx === ri()
+                      }
+                    >
+                      <div class="download-drop-line" />
+                    </Show>
+                    <div
+                      class="download-row"
+                      data-dl-row
+                      classList={{
+                        "download-dragging":
+                          !!drag() && drag()!.fromFile === fi() && drag()!.fromRow === ri(),
+                      }}
+                    >
+                      <span
+                        class="download-handle"
+                        title="拖动排序 / 移到其他文件"
+                        onPointerDown={(e) => startDrag(e, fi(), ri())}
+                      >
+                        ✥
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={r.checked}
+                        onChange={(e) =>
+                          patchRow(fi(), ri(), { checked: e.currentTarget.checked })
+                        }
+                      />
+                      <div class="download-row-main">
+                        <input
+                          class="download-title"
+                          value={r.editTitle}
+                          placeholder="（无标题）"
+                          onInput={(e) =>
+                            patchRow(fi(), ri(), { editTitle: e.currentTarget.value })
+                          }
+                        />
+                        <div class="muted download-url">{r.url}</div>
+                        <Show when={r.ok} fallback={<div class="error">{r.error}</div>}>
+                          <div
+                            class="muted download-snippet"
+                            title="点击看本章全文"
+                            onClick={() => patchRow(fi(), ri(), { expanded: !r.expanded })}
+                          >
+                            {r.char_count} 字{r.cached ? " · 缓存" : ""} · {r.snippet}
+                            <span class="download-expand">
+                              {r.expanded ? "（收起）" : "（点击看全文）"}
+                            </span>
+                          </div>
+                          <Show when={r.expanded}>
+                            <div class="download-content">
+                              <For each={r.paragraphs}>{(para) => <p>{para}</p>}</For>
+                            </div>
+                          </Show>
+                        </Show>
+                      </div>
+                      <div class="download-row-btns">
+                        <button onClick={() => removeRow(fi(), ri())}>✕</button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </For>
+              <Show
+                when={
+                  drag() && drag()!.overFile === fi() && drag()!.overIdx === file.rows.length
+                }
+              >
+                <div class="download-drop-line" />
+              </Show>
+            </div>
+          )}
+        </For>
+        <div class="row" style={{ "margin-top": "10px" }}>
+          <button onClick={addFile}>＋ 新增文件</button>
+          <button disabled={busy() !== "" || selectedCount() === 0} onClick={download}>
+            {busy() === "download" ? "下载中…" : `下载到书库（${selectedCount()} 章）`}
+          </button>
+          <a href="#/">去书库看看</a>
         </div>
       </Show>
     </div>

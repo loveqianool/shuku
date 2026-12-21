@@ -51,7 +51,16 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
 .search-history-item:hover { background: var(--surface2); }
 /* 解析下载页 */
 .download-links { width: 100%; box-sizing: border-box; resize: vertical; }
-.download-merge { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+/* 两级结构：一级文件，二级章节 */
+.download-file-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.download-filename { flex: 1; min-width: 0; font-weight: 600; }
+.download-file-meta { white-space: nowrap; font-size: 13px; }
+.download-file .download-row { margin-left: 18px; }
+.download-empty { margin: 8px 0 8px 18px; border: 1px dashed var(--border); border-radius: 6px; padding: 12px; text-align: center; }
+.download-handle { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; padding: 6px 4px; font-size: 18px; line-height: 1; color: var(--muted, #888); }
+.download-handle:active { cursor: grabbing; }
+.download-dragging { opacity: 0.4; }
+.download-drop-line { height: 3px; background: var(--accent, #4a9eff); border-radius: 2px; margin: 2px 0 2px 18px; }
 .download-row { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--border); }
 .download-row:last-of-type { border-bottom: none; }
 .download-row-main { flex: 1; min-width: 0; }

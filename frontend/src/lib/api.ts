@@ -324,9 +324,7 @@ export interface DownloadPreviewItem {
 }
 
 export interface DownloadJobReq {
-  items: { url: string; title: string }[];
+  files: { filename: string; items: { url: string; title: string }[] }[];
   selector?: string;
   regex?: string;
-  filename: string;
-  merge: boolean;
 }
