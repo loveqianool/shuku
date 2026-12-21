@@ -856,18 +856,19 @@ async fn download_preview(
         .iter()
         .zip(results)
         .map(|(url, res)| match res {
-            Ok(page) => json!({
-                "url": url, "ok": true, "title": page.title,
-                "char_count": page.char_count,
-                "snippet": crate::download::snippet(&page.paragraphs),
+            Ok(fetched) => json!({
+                "url": url, "ok": true, "title": fetched.page.title,
+                "char_count": fetched.page.char_count,
+                "snippet": crate::download::snippet(&fetched.page.paragraphs),
                 // Full text so the preview can expand a chapter inline
                 // and the user verifies extraction before downloading.
-                "paragraphs": page.paragraphs,
+                "paragraphs": fetched.page.paragraphs,
+                "cached": fetched.cached,
                 "error": "",
             }),
             Err(e) => json!({
                 "url": url, "ok": false, "title": "",
-                "char_count": 0, "snippet": "", "paragraphs": [], "error": e.to_string(),
+                "char_count": 0, "snippet": "", "paragraphs": [], "cached": false, "error": e.to_string(),
             }),
         })
         .collect();

@@ -457,19 +457,99 @@ fn default_true() -> bool {
     true
 }
 
+/// One fetched+extracted page; `cached` says it came from the
+/// extraction cache instead of the network.
+pub struct FetchedPage {
+    pub page: ExtractedPage,
+    pub cached: bool,
+}
+
+// Extraction cache: same URL + same selector/regex yields the same
+// content, so re-previewing and the preview -> download step reuse it
+// instead of fetching again (and download writes exactly what was
+// previewed). In-memory only, 30-minute TTL, bounded by entry count
+// and total chars; failures are never cached.
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const CACHE_MAX_ENTRIES: usize = 100;
+const CACHE_MAX_CHARS: usize = 20_000_000;
+
+struct CacheInner {
+    map: std::collections::HashMap<String, (std::time::Instant, ExtractedPage)>,
+    order: std::collections::VecDeque<String>,
+    total_chars: usize,
+}
+
+fn extract_cache() -> &'static std::sync::Mutex<CacheInner> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheInner>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CacheInner {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_chars: 0,
+        })
+    })
+}
+
+fn cache_key(url: &str, spec: &ExtractSpec) -> String {
+    format!(
+        "{url}\0{}\0{}",
+        spec.selector.as_deref().unwrap_or(""),
+        spec.regex.as_deref().unwrap_or("")
+    )
+}
+
+fn cache_get(key: &str) -> Option<ExtractedPage> {
+    let mut inner = extract_cache().lock().ok()?;
+    let (at, page) = inner.map.get(key)?;
+    if at.elapsed() > CACHE_TTL {
+        let (_, old) = inner.map.remove(key).unwrap();
+        inner.total_chars = inner.total_chars.saturating_sub(old.char_count);
+        inner.order.retain(|k| k != key);
+        return None;
+    }
+    Some(page.clone())
+}
+
+fn cache_put(key: String, page: &ExtractedPage) {
+    if page.char_count > CACHE_MAX_CHARS {
+        return;
+    }
+    let Ok(mut inner) = extract_cache().lock() else { return };
+    if let Some((_, old)) = inner.map.remove(&key) {
+        inner.total_chars = inner.total_chars.saturating_sub(old.char_count);
+        inner.order.retain(|k| k != &key);
+    }
+    inner.total_chars += page.char_count;
+    inner.map.insert(key.clone(), (std::time::Instant::now(), page.clone()));
+    inner.order.push_back(key);
+    while inner.map.len() > CACHE_MAX_ENTRIES || inner.total_chars > CACHE_MAX_CHARS {
+        let Some(oldest) = inner.order.pop_front() else { break };
+        if let Some((_, old)) = inner.map.remove(&oldest) {
+            inner.total_chars = inner.total_chars.saturating_sub(old.char_count);
+        }
+    }
+}
+
 /// Fetch one URL through the engine (rate limit / breaker / charset)
 /// and extract its text. Extraction runs on a blocking thread.
+/// Cache hit (same URL + selector/regex within TTL) skips the network.
 pub async fn fetch_and_extract(
     engine: &crate::source::Engine,
     url: &str,
     spec: &ExtractSpec,
-) -> Result<ExtractedPage> {
+) -> Result<FetchedPage> {
+    let key = cache_key(url, spec);
+    if let Some(page) = cache_get(&key) {
+        return Ok(FetchedPage { page, cached: true });
+    }
     let (_status, html) = engine.fetch_url(url, None).await?;
     let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
-    let spec = spec.clone();
-    tokio::task::spawn_blocking(move || extract_page(&html, &base, &spec))
+    let spec_owned = spec.clone();
+    let page = tokio::task::spawn_blocking(move || extract_page(&html, &base, &spec_owned))
         .await
-        .map_err(|e| anyhow!("extract task failed: {e}"))?
+        .map_err(|e| anyhow!("extract task failed: {e}"))??;
+    cache_put(key, &page);
+    Ok(FetchedPage { page, cached: false })
 }
 
 /// Fetch+extract many URLs with bounded concurrency, preserving input
@@ -479,9 +559,9 @@ pub async fn fetch_many(
     engine: std::sync::Arc<crate::source::Engine>,
     urls: Vec<String>,
     spec: ExtractSpec,
-) -> Vec<Result<ExtractedPage>> {
+) -> Vec<Result<FetchedPage>> {
     const CONCURRENCY: usize = 4;
-    let mut out: Vec<Result<ExtractedPage>> = Vec::with_capacity(urls.len());
+    let mut out: Vec<Result<FetchedPage>> = Vec::with_capacity(urls.len());
     for chunk in urls.chunks(CONCURRENCY) {
         let mut handles = Vec::with_capacity(chunk.len());
         for url in chunk {

@@ -319,6 +319,7 @@ export interface DownloadPreviewItem {
   char_count: number;
   snippet: string;
   paragraphs: string[];
+  cached: boolean;
   error: string;
 }
 

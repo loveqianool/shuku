@@ -334,7 +334,8 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
     let mut ok_chars = 0usize;
     for (item, res) in job.items.iter().zip(results) {
         match res {
-            Ok(page) => {
+            Ok(fetched) => {
+                let page = fetched.page;
                 ok_chars += page.char_count;
                 let title = if item.title.trim().is_empty() { page.title } else { item.title.trim().to_string() };
                 parts.push((title, page.paragraphs));

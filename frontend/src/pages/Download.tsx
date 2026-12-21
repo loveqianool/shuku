@@ -206,7 +206,7 @@ const Download: Component = () => {
                       title="点击看本章全文"
                       onClick={() => patchRow(i(), { expanded: !r.expanded })}
                     >
-                      {r.char_count} 字 · {r.snippet}
+                      {r.char_count} 字{r.cached ? " · 缓存" : ""} · {r.snippet}
                       <span class="download-expand">{r.expanded ? "（收起）" : "（点击看全文）"}</span>
                     </div>
                     <Show when={r.expanded}>
