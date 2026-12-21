@@ -8,6 +8,7 @@ import { api, type DownloadPreviewItem } from "../lib/api";
 interface Row extends DownloadPreviewItem {
   checked: boolean;
   editTitle: string;
+  expanded: boolean;
 }
 
 const Download: Component = () => {
@@ -40,7 +41,7 @@ const Download: Component = () => {
     setBusy("preview");
     try {
       const res = await api.downloadPreview(urls, selector().trim(), regex().trim());
-      setRows(res.items.map((i) => ({ ...i, checked: i.ok, editTitle: i.title })));
+      setRows(res.items.map((i) => ({ ...i, checked: i.ok, editTitle: i.title, expanded: false })));
       const first = res.items.find((i) => i.ok && i.title);
       if (first && !filename().trim()) setFilename(first.title);
       const failed = res.items.filter((i) => !i.ok).length;
@@ -200,9 +201,19 @@ const Download: Component = () => {
                   />
                   <div class="muted download-url">{r.url}</div>
                   <Show when={r.ok} fallback={<div class="error">{r.error}</div>}>
-                    <div class="muted download-snippet">
+                    <div
+                      class="muted download-snippet"
+                      title="点击看本章全文"
+                      onClick={() => patchRow(i(), { expanded: !r.expanded })}
+                    >
                       {r.char_count} 字 · {r.snippet}
+                      <span class="download-expand">{r.expanded ? "（收起）" : "（点击看全文）"}</span>
                     </div>
+                    <Show when={r.expanded}>
+                      <div class="download-content">
+                        <For each={r.paragraphs}>{(para) => <p>{para}</p>}</For>
+                      </div>
+                    </Show>
                   </Show>
                 </div>
                 <div class="download-row-btns">

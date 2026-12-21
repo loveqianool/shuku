@@ -58,6 +58,10 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
 .download-title { width: 100%; box-sizing: border-box; }
 .download-url { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .download-snippet { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.download-snippet { cursor: pointer; }
+.download-expand { white-space: nowrap; }
+.download-content { max-height: 50vh; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; margin-top: 6px; overscroll-behavior: contain; }
+.download-content p { margin: 0 0 0.6em; line-height: 1.7; }
 .download-row-btns { display: flex; gap: 4px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 10px; }
 .card h3 { margin: 0 0 4px; font-size: 16px; }

@@ -860,11 +860,14 @@ async fn download_preview(
                 "url": url, "ok": true, "title": page.title,
                 "char_count": page.char_count,
                 "snippet": crate::download::snippet(&page.paragraphs),
+                // Full text so the preview can expand a chapter inline
+                // and the user verifies extraction before downloading.
+                "paragraphs": page.paragraphs,
                 "error": "",
             }),
             Err(e) => json!({
                 "url": url, "ok": false, "title": "",
-                "char_count": 0, "snippet": "", "error": e.to_string(),
+                "char_count": 0, "snippet": "", "paragraphs": [], "error": e.to_string(),
             }),
         })
         .collect();
