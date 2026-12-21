@@ -61,6 +61,8 @@ pub struct PreviewRow {
     pub checked: bool,
     pub pixiv: Option<PixivItem>,
     pub pages: Vec<PreviewPage>,
+    /// Known page count before content is loaded (0 = unknown).
+    pub page_count: usize,
 }
 
 impl PreviewRow {
@@ -79,6 +81,7 @@ impl PreviewRow {
             checked: false,
             pixiv: None,
             pages: Vec::new(),
+            page_count: 0,
         }
     }
 }
@@ -376,11 +379,11 @@ fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
             novel_id: novel.id.clone(),
             page: if multi { None } else { Some(0) },
         }),
+        page_count: if multi { page_rows.len() } else { 1 },
         pages: page_rows,
     }
 }
 
-const SERIES_CONTENT_LIMIT: usize = 60;
 const PREVIEW_ROW_LIMIT: usize = 300;
 
 /// Resolve one Pixiv link into preview groups. Author pages yield one
@@ -442,60 +445,28 @@ async fn resolve_series(
     if chapters.is_empty() {
         return Err(anyhow!("系列里没有章节（或 Cookie 已过期）"));
     }
-    if chapters.len() > SERIES_CONTENT_LIMIT {
-        // Big series: metadata rows only, content fetched at download.
-        let rows = chapters
-            .into_iter()
-            .map(|(cid, title)| PreviewRow {
-                url: format!("https://www.pixiv.net/novel/show.php?id={cid}"),
-                ok: true,
-                title,
-                author: author.clone(),
-                char_count: 0,
-                snippet: "大系列：下载时抓取正文".to_string(),
-                paragraphs: Vec::new(),
-                cached: false,
-                error: String::new(),
-                script: String::new(),
-                checked: true,
-                pixiv: Some(PixivItem { novel_id: cid, page: None }),
-                pages: Vec::new(),
-            })
-            .collect();
-        return Ok(vec![PreviewGroup { name, rows }]);
-    }
-    // Fetch chapter contents with bounded concurrency for page rows.
-    let mut rows: Vec<PreviewRow> = Vec::new();
-    for chunk in chapters.chunks(4) {
-        let mut handles = Vec::new();
-        for (cid, _title) in chunk {
-            let engine = engine.clone();
-            let cookie = cookie.to_string();
-            let cid = cid.clone();
-            handles.push(tokio::spawn(async move {
-                fetch_novel(&engine, &cookie, &cid).await
-            }));
-        }
-        for ((cid, title), h) in chunk.iter().zip(handles) {
-            match h.await {
-                Ok(Ok(novel)) => rows.push(novel_row(&novel, None)),
-                Ok(Err(e)) => {
-                    let mut row = PreviewRow::failed(
-                        &format!("https://www.pixiv.net/novel/show.php?id={cid}"),
-                        e.to_string(),
-                    );
-                    row.title = title.clone();
-                    row.author = author.clone();
-                    row.pixiv = Some(PixivItem { novel_id: cid.clone(), page: None });
-                    rows.push(row);
-                }
-                Err(e) => rows.push(PreviewRow::failed(
-                    &format!("https://www.pixiv.net/novel/show.php?id={cid}"),
-                    format!("抓取任务失败：{e}"),
-                )),
-            }
-        }
-    }
+    // Metadata rows only: content (and page split) loads lazily when
+    // the user clicks a chapter — fetching a whole series here would
+    // take minutes at the throttled pace and die on proxy timeouts.
+    let rows = chapters
+        .into_iter()
+        .map(|(cid, title)| PreviewRow {
+            url: format!("https://www.pixiv.net/novel/show.php?id={cid}"),
+            ok: true,
+            title,
+            author: author.clone(),
+            char_count: 0,
+            snippet: String::new(),
+            paragraphs: Vec::new(),
+            cached: false,
+            error: String::new(),
+            script: String::new(),
+            checked: true,
+            pixiv: Some(PixivItem { novel_id: cid, page: None }),
+            pages: Vec::new(),
+            page_count: 0,
+        })
+        .collect();
     Ok(vec![PreviewGroup { name, rows }])
 }
 
@@ -560,53 +531,24 @@ async fn resolve_user(
             m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
         )
     });
-    // Fetch chapter contents (pages + full text in preview) unless
-    // the author has too many novels; then metadata rows only.
-    let fetch_content = sorted.len() <= SERIES_CONTENT_LIMIT;
-    let mut fetched: HashMap<String, PreviewRow> = HashMap::new();
-    if fetch_content {
-        let ids: Vec<String> = sorted
-            .iter()
-            .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(|x| x.to_string()))
-            .collect();
-        for chunk in ids.chunks(4) {
-            let mut handles = Vec::new();
-            for cid in chunk {
-                let engine = engine.clone();
-                let cookie = cookie.to_string();
-                let cid = cid.clone();
-                handles.push(tokio::spawn(async move {
-                    let r = fetch_novel(&engine, &cookie, &cid).await;
-                    (cid, r)
-                }));
-            }
-            for h in handles {
-                if let Ok((cid, Ok(novel))) = h.await {
-                    fetched.insert(cid, novel_row(&novel, None));
-                }
-            }
-        }
-    }
     for m in sorted {
         let nid = m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
         let title = m.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
-        let row = match fetched.remove(&nid) {
-            Some(row) => row,
-            None => PreviewRow {
-                url: format!("https://www.pixiv.net/novel/show.php?id={nid}"),
-                ok: true,
-                title: title.clone(),
-                author: author.clone(),
-                char_count: m.get("textCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
-                snippet: "作者作品太多：下载时抓取正文".to_string(),
-                paragraphs: Vec::new(),
-                cached: false,
-                error: String::new(),
-                script: String::new(),
-                checked: true,
-                pixiv: Some(PixivItem { novel_id: nid, page: None }),
-                pages: Vec::new(),
-            },
+        let row = PreviewRow {
+            url: format!("https://www.pixiv.net/novel/show.php?id={nid}"),
+            ok: true,
+            title: title.clone(),
+            author: author.clone(),
+            char_count: m.get("textCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
+            snippet: String::new(),
+            paragraphs: Vec::new(),
+            cached: false,
+            error: String::new(),
+            script: String::new(),
+            checked: true,
+            pixiv: Some(PixivItem { novel_id: nid, page: None }),
+            pages: Vec::new(),
+            page_count: m.get("pageCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
         };
         match m.get("seriesId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             Some(sid) => {
@@ -634,6 +576,16 @@ async fn resolve_user(
     groups.extend(series_groups.into_values());
     groups.extend(standalone);
     Ok(groups)
+}
+
+/// Load one chapter's full text + page split (lazy preview click).
+pub async fn fetch_one_row(
+    engine: &std::sync::Arc<Engine>,
+    cookie: &str,
+    novel_id: &str,
+) -> Result<PreviewRow> {
+    let novel = fetch_novel(engine, cookie, novel_id).await?;
+    Ok(novel_row(&novel, None))
 }
 
 /// Fetch one Pixiv chapter page for the download queue.

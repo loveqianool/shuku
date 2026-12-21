@@ -309,6 +309,16 @@ export const api = {
       // Pixiv series previews fetch chapters at a throttled pace.
       signal: AbortSignal.timeout(600000),
     }),
+  downloadFetchOne: (body: {
+    url: string;
+    selector?: string;
+    regex?: string;
+    pixiv?: PixivItemRef | null;
+  }) =>
+    req<DownloadPreviewItem>("/api/download/fetch-one", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   downloadCreate: (job: DownloadJobReq) =>
     req<TaskItem>("/api/download", { method: "POST", body: JSON.stringify(job) }),
   pixivCookieStatus: () =>
@@ -341,6 +351,7 @@ export interface DownloadPreviewItem {
   checked: boolean;
   pixiv: PixivItemRef | null;
   pages: DownloadPreviewPage[];
+  page_count: number;
 }
 
 export interface DownloadPreviewPage {

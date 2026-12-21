@@ -22,6 +22,7 @@ interface Row extends Omit<DownloadPreviewItem, "pages"> {
   checked: boolean;
   editTitle: string;
   expanded: boolean;
+  loading: boolean;
   pages: PageRow[];
 }
 
@@ -58,6 +59,12 @@ const Download: Component = () => {
   const [error, setError] = createSignal("");
   const [drag, setDrag] = createSignal<DragState | null>(null);
   const [fileDrag, setFileDrag] = createSignal<{ from: number; over: number } | null>(null);
+  const [sectionDrag, setSectionDrag] = createSignal<{
+    fromFile: number;
+    fromSection: number;
+    overFile: number;
+    overIdx: number; // insertion index within overFile's sections
+  } | null>(null);
   const [cookieConfigured, setCookieConfigured] = createSignal<boolean | null>(null);
   const [cookieInput, setCookieInput] = createSignal("");
   const [intervalMin, setIntervalMin] = createSignal("3");
@@ -121,6 +128,7 @@ const Download: Component = () => {
                 ...i,
                 editTitle: i.title,
                 expanded: false,
+                loading: false,
                 pages: i.pages.map((pg) => ({ ...pg, expanded: false })),
               })),
             },
@@ -192,6 +200,72 @@ const Download: Component = () => {
           : f,
       ),
     );
+
+  const rowLoaded = (r: Row) => r.paragraphs.length > 0 || r.pages.length > 0;
+
+  // Preview rows are metadata-only; clicking a chapter loads its
+  // full text + page split on demand (one short request).
+  const loadRow = async (fi: number, si: number, ri: number): Promise<boolean> => {
+    const r = files()[fi]?.sections[si]?.rows[ri];
+    if (!r || rowLoaded(r) || r.loading) return true;
+    patchRow(fi, si, ri, { loading: true });
+    try {
+      const full = await api.downloadFetchOne({
+        url: r.url,
+        selector: selector().trim() || undefined,
+        regex: regex().trim() || undefined,
+        pixiv: r.pixiv,
+      });
+      patchRow(fi, si, ri, {
+        loading: false,
+        expanded: true,
+        char_count: full.char_count,
+        snippet: full.snippet,
+        paragraphs: full.paragraphs,
+        script: full.script,
+        page_count: full.page_count,
+        author: full.author || r.author,
+        pages: full.pages.map((pg) => ({ ...pg, checked: pg.checked && r.checked, expanded: false })),
+      });
+      return true;
+    } catch (e) {
+      patchRow(fi, si, ri, { loading: false });
+      setError(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  };
+
+  const clickSnippet = (fi: number, si: number, ri: number) => {
+    const r = files()[fi]?.sections[si]?.rows[ri];
+    if (!r) return;
+    if (rowLoaded(r)) patchRow(fi, si, ri, { expanded: !r.expanded });
+    else void loadRow(fi, si, ri);
+  };
+
+  // Load every chapter one by one (short requests, no proxy timeout)
+  // so page-level checkboxes appear for the whole preview.
+  const loadAll = async () => {
+    const targets: [number, number, number][] = [];
+    files().forEach((f, fi) =>
+      f.sections.forEach((sec, si) =>
+        sec.rows.forEach((r, ri) => {
+          if (r.ok && !rowLoaded(r)) targets.push([fi, si, ri]);
+        }),
+      ),
+    );
+    if (targets.length === 0) return;
+    setBusy("preview");
+    let done = 0;
+    for (const [fi, si, ri] of targets) {
+      if (!(await loadRow(fi, si, ri))) break;
+      // Collapse again: loading all is for page checkboxes, not reading.
+      patchRow(fi, si, ri, { expanded: false });
+      done += 1;
+      setMessage(`加载正文 ${done}/${targets.length}…`);
+    }
+    setBusy("");
+    if (done === targets.length) setMessage(`正文已全部加载（${done} 章），分页可逐页勾选。`);
+  };
 
   const removeRow = (fi: number, si: number, ri: number) =>
     setFiles(
@@ -355,6 +429,55 @@ const Download: Component = () => {
     window.addEventListener("pointerup", onUp);
   };
 
+  // Drag a whole subtitle section (with its chapters) to reorder
+  // within a file or move into another file.
+  const startSectionDrag = (e: PointerEvent, fi: number, si: number) => {
+    e.preventDefault();
+    setSectionDrag({ fromFile: fi, fromSection: si, overFile: fi, overIdx: si });
+    const onMove = (ev: PointerEvent) => {
+      const d = sectionDrag();
+      if (!d) return;
+      if (ev.clientY < 80) window.scrollBy(0, -12);
+      else if (ev.clientY > window.innerHeight - 80) window.scrollBy(0, 12);
+      const containers = document.querySelectorAll<HTMLElement>("[data-dl-section]");
+      const order = sectionOrder();
+      let best = 0;
+      let bestDist = Infinity;
+      containers.forEach((el, idx) => {
+        const r = el.getBoundingClientRect();
+        const dist = ev.clientY < r.top ? r.top - ev.clientY : ev.clientY > r.bottom ? ev.clientY - r.bottom : 0;
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = idx;
+        }
+      });
+      const at = order[best] ?? { fi: 0, si: 0 };
+      const rect = containers[best]?.getBoundingClientRect();
+      const after = rect ? ev.clientY > rect.top + rect.height / 2 : false;
+      setSectionDrag({ ...d, overFile: at.fi, overIdx: at.si + (after ? 1 : 0) });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const d = sectionDrag();
+      setSectionDrag(null);
+      if (!d) return;
+      const groups = files().map((f) => ({ ...f, sections: [...f.sections] }));
+      const [moved] = groups[d.fromFile].sections.splice(d.fromSection, 1);
+      if (!moved) return;
+      if (groups[d.fromFile].sections.length === 0) {
+        groups[d.fromFile].sections.push({ key: nextKey++, subtitle: "", rows: [] });
+      }
+      let insertAt = d.overIdx;
+      if (d.overFile === d.fromFile && d.fromSection < insertAt) insertAt -= 1;
+      insertAt = Math.max(0, Math.min(insertAt, groups[d.overFile].sections.length));
+      groups[d.overFile].sections.splice(insertAt, 0, moved);
+      setFiles(groups);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   const pollTask = (id: string) => {
     window.clearInterval(pollTimer);
     let tries = 0;
@@ -441,25 +564,6 @@ const Download: Component = () => {
         sections: f.sections.map((sec) => ({ ...sec, rows: sec.rows.map(fn) })),
       })),
     );
-  const filterScript = (want: string) =>
-    mapRows((r) => ({
-      ...r,
-      checked:
-        r.pages.length > 0
-          ? r.checked
-          : r.script && r.script !== want
-            ? false
-            : r.script === want
-              ? true
-              : r.checked,
-      pages: r.pages.map((pg) =>
-        pg.script && pg.script !== want
-          ? { ...pg, checked: false }
-          : pg.script === want
-            ? { ...pg, checked: true }
-            : pg,
-      ),
-    }));
   const checkAll = () =>
     mapRows((r) => ({
       ...r,
@@ -587,8 +691,9 @@ const Download: Component = () => {
           它就变成对方的副标题；点内容片段看全文。
         </p>
         <div class="row" style={{ "margin-bottom": "8px" }}>
-          <button onClick={() => filterScript("简体")}>只取简体</button>
-          <button onClick={() => filterScript("繁体")}>只取繁体</button>
+          <button disabled={busy() !== ""} onClick={loadAll}>
+            加载全部正文
+          </button>
           <button onClick={checkAll}>全勾</button>
           <button onClick={sortByChapter}>按章节号排序</button>
         </div>
@@ -632,8 +737,34 @@ const Download: Component = () => {
               </div>
               <For each={file.sections}>
                 {(section, si) => (
-                  <div class="download-section" data-dl-section>
+                  <>
+                    <Show
+                      when={
+                        sectionDrag() &&
+                        sectionDrag()!.overFile === fi() &&
+                        sectionDrag()!.overIdx === si()
+                      }
+                    >
+                      <div class="download-drop-line" />
+                    </Show>
+                    <div
+                      class="download-section"
+                      data-dl-section
+                      classList={{
+                        "download-dragging":
+                          !!sectionDrag() &&
+                          sectionDrag()!.fromFile === fi() &&
+                          sectionDrag()!.fromSection === si(),
+                      }}
+                    >
                     <div class="download-section-head">
+                      <span
+                        class="download-handle"
+                        title="拖动副标题（带章节一起）排序或移到其他文件"
+                        onPointerDown={(e) => startSectionDrag(e, fi(), si())}
+                      >
+                        ✥
+                      </span>
                       <input
                         class="download-subtitle"
                         placeholder="副标题（可空，如 第一部）"
@@ -715,18 +846,24 @@ const Download: Component = () => {
                                 <Show
                                   when={r.paragraphs.length > 0}
                                   fallback={
-                                    <div class="muted">
-                                      {r.char_count} 字{r.author ? ` · ${r.author}` : ""} ·{" "}
-                                      {r.snippet}
+                                    <div
+                                      class="muted download-snippet"
+                                      title="点击加载本章全文"
+                                      onClick={() => clickSnippet(fi(), si(), ri())}
+                                    >
+                                      {r.char_count > 0 ? `${r.char_count} 字` : ""}
+                                      {r.author ? ` · ${r.author}` : ""}
+                                      {r.page_count > 1 ? ` · 共 ${r.page_count} 页` : ""}
+                                      <span class="download-expand">
+                                        {r.loading ? "（加载中…）" : "（点击加载全文）"}
+                                      </span>
                                     </div>
                                   }
                                 >
                                   <div
                                     class="muted download-snippet"
                                     title="点击看本章全文"
-                                    onClick={() =>
-                                      patchRow(fi(), si(), ri(), { expanded: !r.expanded })
-                                    }
+                                    onClick={() => clickSnippet(fi(), si(), ri())}
                                   >
                                     {r.char_count} 字{r.author ? ` · ${r.author}` : ""}
                                     {r.script ? ` · ${r.script}` : ""}
@@ -797,7 +934,18 @@ const Download: Component = () => {
                     >
                       <div class="download-drop-line" />
                     </Show>
-                  </div>
+                    </div>
+                    <Show
+                      when={
+                        sectionDrag() &&
+                        sectionDrag()!.overFile === fi() &&
+                        sectionDrag()!.overIdx === file.sections.length &&
+                        si() === file.sections.length - 1
+                      }
+                    >
+                      <div class="download-drop-line" />
+                    </Show>
+                  </>
                 )}
               </For>
               <div class="row" style={{ "margin-top": "6px" }}>

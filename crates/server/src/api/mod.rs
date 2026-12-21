@@ -203,6 +203,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sources/subscribe", post(subscribe_sources))
         .route("/api/picker/fetch", post(picker_fetch))
         .route("/api/download/preview", post(download_preview))
+        .route("/api/download/fetch-one", post(download_fetch_one))
         .route("/api/download", post(download_create))
         .route("/api/settings/pixiv", get(pixiv_cookie_status).post(pixiv_cookie_set))
         .route("/api/books/{id}/progress", get(get_progress).put(put_progress).delete(delete_progress))
@@ -907,6 +908,7 @@ async fn download_preview(
                     checked: true,
                     pixiv: None,
                     pages: Vec::new(),
+                    page_count: 1,
                 },
                 Err(e) => PreviewRow::failed(url, e.to_string()),
             })
@@ -943,6 +945,63 @@ async fn download_preview(
         warnings.push(format!("已去掉 {dupes} 个重复章节"));
     }
     Ok(Json(json!({ "groups": groups, "warnings": warnings })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FetchOneReq {
+    pub url: String,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub regex: Option<String>,
+    #[serde(default)]
+    pub pixiv: Option<crate::pixiv::PixivItem>,
+}
+
+/// Lazy-load one preview chapter's full text + page split. Preview
+/// lists are metadata-only so they return in seconds; fetching a
+/// whole series/author page upfront would run for minutes at the
+/// Pixiv throttle pace and die on proxy (Cloudflare) timeouts.
+async fn download_fetch_one(
+    State(s): State<AppState>,
+    Json(req): Json<FetchOneReq>,
+) -> ApiResult<Json<Value>> {
+    let cookie = s
+        .db
+        .get_setting("pixiv_cookie")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    load_pixiv_interval(&s).await;
+    if let Some(px) = &req.pixiv {
+        let row = crate::pixiv::fetch_one_row(&s.engine, &cookie, &px.novel_id)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
+    }
+    let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
+    let item = crate::download::DownloadItem { url: req.url.clone(), title: String::new(), pixiv: None };
+    let fetched = crate::download::fetch_and_extract(&s.engine, &item, &spec, &cookie)
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let row = crate::pixiv::PreviewRow {
+        url: req.url.clone(),
+        ok: true,
+        title: fetched.page.title.clone(),
+        author: String::new(),
+        char_count: fetched.page.char_count,
+        snippet: crate::download::snippet(&fetched.page.paragraphs),
+        paragraphs: fetched.page.paragraphs,
+        cached: fetched.cached,
+        error: String::new(),
+        script: String::new(),
+        checked: true,
+        pixiv: None,
+        pages: Vec::new(),
+        page_count: 1,
+    };
+    Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)))
 }
 
 async fn load_pixiv_interval(s: &AppState) {
