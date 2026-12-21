@@ -392,6 +392,9 @@ pub struct DownloadItem {
     /// HTML extraction (selector/regex do not apply).
     #[serde(default)]
     pub pixiv: Option<crate::pixiv::PixivItem>,
+    /// Set for cool18 chapters: thread id (bbs taken from the URL).
+    #[serde(default)]
+    pub cool18: Option<String>,
 }
 
 /// One subtitle section inside a file: an optional subtitle heading
@@ -574,20 +577,30 @@ pub async fn fetch_and_extract(
     pixiv_cookie: &str,
 ) -> Result<FetchedPage> {
     let url = &item.url;
-    let key = match &item.pixiv {
-        Some(px) => format!(
+    let key = match (&item.pixiv, &item.cool18) {
+        (Some(px), _) => format!(
             "pixiv:{}:{}",
             px.novel_id,
             px.page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
         ),
-        None => cache_key(url, spec),
+        (None, Some(tid)) => format!("cool18:{tid}"),
+        (None, None) => cache_key(url, spec),
     };
     if let Some(page) = cache_get(&key) {
         return Ok(FetchedPage { page, cached: true });
     }
-    let page = match &item.pixiv {
-        Some(px) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
-        None => {
+    let page = match (&item.pixiv, &item.cool18) {
+        (Some(px), _) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
+        (None, Some(tid)) => {
+            let bbs = crate::cool18::parse_cool18_url(url)
+                .map(|r| match r {
+                    crate::cool18::Cool18Ref::Thread { bbs, .. } => bbs,
+                    crate::cool18::Cool18Ref::Search { bbs, .. } => bbs,
+                })
+                .unwrap_or_else(|| "bbs4".to_string());
+            crate::cool18::fetch_item(engine, &bbs, tid).await?
+        }
+        (None, None) => {
             let (_status, html) = engine.fetch_url(url, None).await?;
             let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
             let spec_owned = spec.clone();

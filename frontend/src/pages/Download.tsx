@@ -219,6 +219,7 @@ const Download: Component = () => {
         selector: selector().trim() || undefined,
         regex: regex().trim() || undefined,
         pixiv: r.pixiv,
+        cool18: r.cool18,
       });
       patchRow(fi, si, ri, {
         loading: false,
@@ -542,7 +543,7 @@ const Download: Component = () => {
                 }));
               }
               return r.checked
-                ? [{ url: r.url, title: r.editTitle.trim(), pixiv: r.pixiv }]
+                ? [{ url: r.url, title: r.editTitle.trim(), pixiv: r.pixiv, cool18: r.cool18 }]
                 : [];
             }),
           }))
@@ -636,7 +637,7 @@ const Download: Component = () => {
         <textarea
           class="download-links"
           rows={5}
-          placeholder={"贴小说链接，一行一个，可多个。\n普通网页，或 Pixiv 系列 / 单篇 / 作者页链接"}
+          placeholder={"贴小说链接，一行一个，可多个。\n普通网页、Pixiv 系列/单篇/作者页、cool18 搜索页/帖子"}
           value={links()}
           onInput={(e) => setLinks(e.currentTarget.value)}
         />

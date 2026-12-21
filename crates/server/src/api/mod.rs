@@ -868,15 +868,24 @@ async fn download_preview(
     let mut groups: Vec<PreviewGroup> = Vec::new();
     let mut web_urls: Vec<String> = Vec::new();
     for u in &urls {
-        match parse_pixiv_url(u) {
-            Some(r) => match crate::pixiv::resolve(&s.engine, &cookie, &r).await {
+        if let Some(r) = parse_pixiv_url(u) {
+            match crate::pixiv::resolve(&s.engine, &cookie, &r).await {
                 Ok(gs) => groups.extend(gs),
                 Err(e) => groups.push(PreviewGroup {
                     name: String::new(),
                     rows: vec![PreviewRow::failed(u, e.to_string())],
                 }),
-            },
-            None => web_urls.push(u.clone()),
+            }
+        } else if let Some(r) = crate::cool18::parse_cool18_url(u) {
+            match crate::cool18::resolve(&s.engine, &r).await {
+                Ok(gs) => groups.extend(gs),
+                Err(e) => groups.push(PreviewGroup {
+                    name: String::new(),
+                    rows: vec![PreviewRow::failed(u, e.to_string())],
+                }),
+            }
+        } else {
+            web_urls.push(u.clone());
         }
     }
     if !web_urls.is_empty() {
@@ -886,6 +895,7 @@ async fn download_preview(
                 url: u.clone(),
                 title: String::new(),
                 pixiv: None,
+                cool18: None,
             })
             .collect();
         let results =
@@ -909,6 +919,7 @@ async fn download_preview(
                     pixiv: None,
                     pages: Vec::new(),
                     page_count: 1,
+                    cool18: None,
                 },
                 Err(e) => PreviewRow::failed(url, e.to_string()),
             })
@@ -926,17 +937,18 @@ async fn download_preview(
     let mut seen = std::collections::HashSet::new();
     let mut dupes = 0usize;
     for g in &mut groups {
-        g.rows.retain(|r| match &r.pixiv {
-            Some(px) => {
-                let key = px.novel_id.clone();
-                if seen.insert(key) {
-                    true
-                } else {
-                    dupes += 1;
-                    false
-                }
+        g.rows.retain(|r| {
+            let key = match (&r.pixiv, &r.cool18) {
+                (Some(px), _) => format!("pixiv:{}", px.novel_id),
+                (None, Some(tid)) => format!("cool18:{tid}"),
+                (None, None) => return true,
+            };
+            if seen.insert(key) {
+                true
+            } else {
+                dupes += 1;
+                false
             }
-            None => true,
         });
     }
     groups.retain(|g| !g.rows.is_empty());
@@ -956,6 +968,8 @@ pub struct FetchOneReq {
     pub regex: Option<String>,
     #[serde(default)]
     pub pixiv: Option<crate::pixiv::PixivItem>,
+    #[serde(default)]
+    pub cool18: Option<String>,
 }
 
 /// Lazy-load one preview chapter's full text + page split. Preview
@@ -980,8 +994,20 @@ async fn download_fetch_one(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
     }
+    if let Some(tid) = &req.cool18 {
+        let bbs = crate::cool18::parse_cool18_url(&req.url)
+            .map(|r| match r {
+                crate::cool18::Cool18Ref::Thread { bbs, .. } => bbs,
+                crate::cool18::Cool18Ref::Search { bbs, .. } => bbs,
+            })
+            .unwrap_or_else(|| "bbs4".to_string());
+        let row = crate::cool18::fetch_one_row(&s.engine, &bbs, tid)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
+    }
     let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
-    let item = crate::download::DownloadItem { url: req.url.clone(), title: String::new(), pixiv: None };
+    let item = crate::download::DownloadItem { url: req.url.clone(), title: String::new(), pixiv: None, cool18: None };
     let fetched = crate::download::fetch_and_extract(&s.engine, &item, &spec, &cookie)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -1000,6 +1026,7 @@ async fn download_fetch_one(
         pixiv: None,
         pages: Vec::new(),
         page_count: 1,
+        cool18: None,
     };
     Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)))
 }

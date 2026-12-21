@@ -63,6 +63,8 @@ pub struct PreviewRow {
     pub pages: Vec<PreviewPage>,
     /// Known page count before content is loaded (0 = unknown).
     pub page_count: usize,
+    /// Set for cool18 chapters: thread id.
+    pub cool18: Option<String>,
 }
 
 impl PreviewRow {
@@ -82,6 +84,7 @@ impl PreviewRow {
             pixiv: None,
             pages: Vec::new(),
             page_count: 0,
+            cool18: None,
         }
     }
 }
@@ -380,6 +383,7 @@ fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
             page: if multi { None } else { Some(0) },
         }),
         page_count: if multi { page_rows.len() } else { 1 },
+        cool18: None,
         pages: page_rows,
     }
 }
@@ -465,6 +469,7 @@ async fn resolve_series(
             pixiv: Some(PixivItem { novel_id: cid, page: None }),
             pages: Vec::new(),
             page_count: 0,
+            cool18: None,
         })
         .collect();
     Ok(vec![PreviewGroup { name, rows }])
@@ -549,6 +554,7 @@ async fn resolve_user(
             pixiv: Some(PixivItem { novel_id: nid, page: None }),
             pages: Vec::new(),
             page_count: m.get("pageCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
+            cool18: None,
         };
         match m.get("seriesId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             Some(sid) => {
