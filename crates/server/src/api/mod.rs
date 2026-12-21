@@ -204,6 +204,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/picker/fetch", post(picker_fetch))
         .route("/api/download/preview", post(download_preview))
         .route("/api/download", post(download_create))
+        .route("/api/settings/pixiv", get(pixiv_cookie_status).post(pixiv_cookie_set))
         .route("/api/books/{id}/progress", get(get_progress).put(put_progress).delete(delete_progress))
         .route("/api/books/{id}/reading-time", post(add_reading_time))
         .route("/api/stats", get(reading_stats))
@@ -828,13 +829,16 @@ pub struct DownloadPreviewReq {
     pub regex: Option<String>,
 }
 
-/// Preview pasted links: fetch+extract each, report title/size/
-/// snippet per link so the user confirms the chapter list before any
-/// file is written. Extraction failures are per-item, not whole-request.
+/// Preview pasted links into file groups (level 1 = file, level 2 =
+/// chapters). Pixiv links (series / novel / author page) resolve via
+/// the Pixiv plugin into one group per book; plain web links share
+/// one group. Duplicate Pixiv chapters across links are dropped.
+/// Extraction failures are per-row, not whole-request.
 async fn download_preview(
     State(s): State<AppState>,
     Json(req): Json<DownloadPreviewReq>,
 ) -> ApiResult<Json<Value>> {
+    use crate::pixiv::{parse_pixiv_url, PreviewGroup, PreviewRow};
     let urls: Vec<String> = req
         .urls
         .iter()
@@ -850,29 +854,125 @@ async fn download_preview(
             _ => return Err(ApiError::bad_request(format!("invalid url: {u}"))),
         }
     }
+    let cookie = s
+        .db
+        .get_setting("pixiv_cookie")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
-    let results = crate::download::fetch_many(s.engine.clone(), urls.clone(), spec).await;
-    let items: Vec<Value> = urls
-        .iter()
-        .zip(results)
-        .map(|(url, res)| match res {
-            Ok(fetched) => json!({
-                "url": url, "ok": true, "title": fetched.page.title,
-                "char_count": fetched.page.char_count,
-                "snippet": crate::download::snippet(&fetched.page.paragraphs),
-                // Full text so the preview can expand a chapter inline
-                // and the user verifies extraction before downloading.
-                "paragraphs": fetched.page.paragraphs,
-                "cached": fetched.cached,
-                "error": "",
-            }),
-            Err(e) => json!({
-                "url": url, "ok": false, "title": "",
-                "char_count": 0, "snippet": "", "paragraphs": [], "cached": false, "error": e.to_string(),
-            }),
-        })
-        .collect();
-    Ok(Json(json!({ "items": items })))
+
+    let mut groups: Vec<PreviewGroup> = Vec::new();
+    let mut web_urls: Vec<String> = Vec::new();
+    for u in &urls {
+        match parse_pixiv_url(u) {
+            Some(r) => match crate::pixiv::resolve(&s.engine, &cookie, &r).await {
+                Ok(gs) => groups.extend(gs),
+                Err(e) => groups.push(PreviewGroup {
+                    name: String::new(),
+                    rows: vec![PreviewRow::failed(u, e.to_string())],
+                }),
+            },
+            None => web_urls.push(u.clone()),
+        }
+    }
+    if !web_urls.is_empty() {
+        let items: Vec<crate::download::DownloadItem> = web_urls
+            .iter()
+            .map(|u| crate::download::DownloadItem {
+                url: u.clone(),
+                title: String::new(),
+                pixiv: None,
+            })
+            .collect();
+        let results =
+            crate::download::fetch_many(s.engine.clone(), items, spec, cookie.clone()).await;
+        let rows: Vec<PreviewRow> = web_urls
+            .iter()
+            .zip(results)
+            .map(|(url, res)| match res {
+                Ok(fetched) => PreviewRow {
+                    url: url.clone(),
+                    ok: true,
+                    title: fetched.page.title.clone(),
+                    author: String::new(),
+                    char_count: fetched.page.char_count,
+                    snippet: crate::download::snippet(&fetched.page.paragraphs),
+                    paragraphs: fetched.page.paragraphs,
+                    cached: fetched.cached,
+                    error: String::new(),
+                    script: String::new(),
+                    checked: true,
+                    pixiv: None,
+                },
+                Err(e) => PreviewRow::failed(url, e.to_string()),
+            })
+            .collect();
+        let name = rows
+            .iter()
+            .find(|r| r.ok && !r.title.is_empty())
+            .map(|r| r.title.clone())
+            .unwrap_or_default();
+        groups.push(PreviewGroup { name, rows });
+    }
+
+    // Dedupe Pixiv chapters pasted via several links (cross-account
+    //拼书 often overlaps); first occurrence wins.
+    let mut seen = std::collections::HashSet::new();
+    let mut dupes = 0usize;
+    for g in &mut groups {
+        g.rows.retain(|r| match &r.pixiv {
+            Some(px) => {
+                let key = format!(
+                    "{}:{}",
+                    px.novel_id,
+                    px.page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
+                );
+                if seen.insert(key) {
+                    true
+                } else {
+                    dupes += 1;
+                    false
+                }
+            }
+            None => true,
+        });
+    }
+    groups.retain(|g| !g.rows.is_empty());
+    let mut warnings: Vec<String> = Vec::new();
+    if dupes > 0 {
+        warnings.push(format!("已去掉 {dupes} 个重复章节"));
+    }
+    Ok(Json(json!({ "groups": groups, "warnings": warnings })))
+}
+
+async fn pixiv_cookie_status(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    let configured = s
+        .db
+        .get_setting("pixiv_cookie")
+        .await
+        .ok()
+        .flatten()
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    Ok(Json(json!({ "configured": configured })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PixivCookieReq {
+    pub cookie: String,
+}
+
+/// Store the Pixiv login cookie (PHPSESSID=...). Empty clears it.
+/// The value is never returned by any endpoint.
+async fn pixiv_cookie_set(
+    State(s): State<AppState>,
+    Json(req): Json<PixivCookieReq>,
+) -> ApiResult<Json<Value>> {
+    let cookie = req.cookie.trim().to_string();
+    s.db.set_setting("pixiv_cookie", &cookie).await?;
+    Ok(Json(json!({ "configured": !cookie.is_empty() })))
 }
 
 /// Queue a download job (crawl queue, type `download`): the worker
@@ -882,8 +982,8 @@ async fn download_create(
     Json(job): Json<crate::download::DownloadJob>,
 ) -> ApiResult<Json<Value>> {
     let total = job.total_items();
-    if total == 0 || total > 50 {
-        return Err(ApiError::bad_request("download must contain 1..=50 links"));
+    if total == 0 || total > 300 {
+        return Err(ApiError::bad_request("download must contain 1..=300 chapters"));
     }
     let files = job.normalized_files();
     for item in files.iter().flat_map(|f| f.items.iter()) {

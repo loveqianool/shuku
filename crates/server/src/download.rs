@@ -369,6 +369,10 @@ pub struct DownloadItem {
     pub url: String,
     #[serde(default)]
     pub title: String,
+    /// Set for Pixiv chapters: fetch via the Pixiv plugin instead of
+    /// HTML extraction (selector/regex do not apply).
+    #[serde(default)]
+    pub pixiv: Option<crate::pixiv::PixivItem>,
 }
 
 /// One output file in a download job: chapters (items) in order,
@@ -506,19 +510,33 @@ fn cache_put(key: String, page: &ExtractedPage) {
 /// Cache hit (same URL + selector/regex within TTL) skips the network.
 pub async fn fetch_and_extract(
     engine: &crate::source::Engine,
-    url: &str,
+    item: &DownloadItem,
     spec: &ExtractSpec,
+    pixiv_cookie: &str,
 ) -> Result<FetchedPage> {
-    let key = cache_key(url, spec);
+    let url = &item.url;
+    let key = match &item.pixiv {
+        Some(px) => format!(
+            "pixiv:{}:{}",
+            px.novel_id,
+            px.page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
+        ),
+        None => cache_key(url, spec),
+    };
     if let Some(page) = cache_get(&key) {
         return Ok(FetchedPage { page, cached: true });
     }
-    let (_status, html) = engine.fetch_url(url, None).await?;
-    let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
-    let spec_owned = spec.clone();
-    let page = tokio::task::spawn_blocking(move || extract_page(&html, &base, &spec_owned))
-        .await
-        .map_err(|e| anyhow!("extract task failed: {e}"))??;
+    let page = match &item.pixiv {
+        Some(px) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
+        None => {
+            let (_status, html) = engine.fetch_url(url, None).await?;
+            let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
+            let spec_owned = spec.clone();
+            tokio::task::spawn_blocking(move || extract_page(&html, &base, &spec_owned))
+                .await
+                .map_err(|e| anyhow!("extract task failed: {e}"))??
+        }
+    };
     cache_put(key, &page);
     Ok(FetchedPage { page, cached: false })
 }
@@ -528,19 +546,21 @@ pub async fn fetch_and_extract(
 /// same-site batches stay polite.
 pub async fn fetch_many(
     engine: std::sync::Arc<crate::source::Engine>,
-    urls: Vec<String>,
+    items: Vec<DownloadItem>,
     spec: ExtractSpec,
+    pixiv_cookie: String,
 ) -> Vec<Result<FetchedPage>> {
     const CONCURRENCY: usize = 4;
-    let mut out: Vec<Result<FetchedPage>> = Vec::with_capacity(urls.len());
-    for chunk in urls.chunks(CONCURRENCY) {
+    let mut out: Vec<Result<FetchedPage>> = Vec::with_capacity(items.len());
+    for chunk in items.chunks(CONCURRENCY) {
         let mut handles = Vec::with_capacity(chunk.len());
-        for url in chunk {
+        for item in chunk {
             let engine = engine.clone();
             let spec = spec.clone();
-            let url = url.clone();
+            let item = item.clone();
+            let cookie = pixiv_cookie.clone();
             handles.push(tokio::spawn(async move {
-                fetch_and_extract(&engine, &url, &spec).await
+                fetch_and_extract(&engine, &item, &spec, &cookie).await
             }));
         }
         for h in handles {

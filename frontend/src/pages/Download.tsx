@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, Show, type Component } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show, type Component } from "solid-js";
 import { api, type DownloadPreviewItem } from "../lib/api";
 
 // 解析下载：贴链接（可多个）→ 预览成两级结构：一级是文件
@@ -36,6 +36,25 @@ const Download: Component = () => {
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
   const [drag, setDrag] = createSignal<DragState | null>(null);
+  const [cookieConfigured, setCookieConfigured] = createSignal<boolean | null>(null);
+  const [cookieInput, setCookieInput] = createSignal("");
+  onMount(async () => {
+    try {
+      setCookieConfigured((await api.pixivCookieStatus()).configured);
+    } catch {
+      setCookieConfigured(null);
+    }
+  });
+  const saveCookie = async () => {
+    try {
+      const r = await api.pixivCookieSet(cookieInput().trim());
+      setCookieConfigured(r.configured);
+      setCookieInput("");
+      setMessage(r.configured ? "Pixiv Cookie 已保存。" : "Pixiv Cookie 已清除。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
   let pollTimer: number | undefined;
   onCleanup(() => window.clearInterval(pollTimer));
 
@@ -56,19 +75,20 @@ const Download: Component = () => {
     setBusy("preview");
     try {
       const res = await api.downloadPreview(urls, selector().trim(), regex().trim());
-      const rows = res.items.map((i) => ({
-        ...i,
-        checked: i.ok,
-        editTitle: i.title,
-        expanded: false,
-      }));
-      const first = res.items.find((i) => i.ok && i.title);
-      setFiles([{ key: nextKey++, name: first?.title ?? "", rows }]);
-      const failed = res.items.filter((i) => !i.ok).length;
+      setFiles(
+        res.groups.map((g) => ({
+          key: nextKey++,
+          name: g.name,
+          rows: g.rows.map((i) => ({ ...i, editTitle: i.title, expanded: false })),
+        })),
+      );
+      const all = res.groups.flatMap((g) => g.rows);
+      const failed = all.filter((i) => !i.ok).length;
+      const notes = [...res.warnings];
+      if (failed > 0) notes.push(`${failed} 章提取失败`);
       setMessage(
-        failed > 0
-          ? `预览完成，${failed} 个链接提取失败（可改选择器/正则后重新预览）。`
-          : "预览完成：改文件名、拖动章节分组，确认后点下载。",
+        "预览完成：改文件名、拖动章节分组，确认后点下载。" +
+          (notes.length ? `（${notes.join("；")}）` : ""),
       );
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -188,7 +208,7 @@ const Download: Component = () => {
         filename: f.name.trim(),
         items: f.rows
           .filter((r) => r.checked)
-          .map((r) => ({ url: r.url, title: r.editTitle.trim() })),
+          .map((r) => ({ url: r.url, title: r.editTitle.trim(), pixiv: r.pixiv })),
       }))
       .filter((f) => f.items.length > 0);
     setError("");
@@ -212,6 +232,44 @@ const Download: Component = () => {
     }
   };
 
+  // 繁/简双版分页：只勾选指定字体（无标记的行不动）。
+  const filterScript = (want: string) =>
+    setFiles(
+      files().map((f) => ({
+        ...f,
+        rows: f.rows.map((r) =>
+          r.script && r.script !== want ? { ...r, checked: false } : r.script === want ? { ...r, checked: true } : r,
+        ),
+      })),
+    );
+  const checkAll = () =>
+    setFiles(files().map((f) => ({ ...f, rows: f.rows.map((r) => ({ ...r, checked: r.ok })) })));
+  // 按标题里的章节号排序（跨账号拼书用）：认 第X章 / #N / 尾部数字。
+  const chapterNo = (title: string): number => {
+    const cn: Record<string, number> = { 零:0, 一:1, 二:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9, 十:10, 百:100 };
+    let m = title.match(/第([0-9]+)[章回篇节辑卷部]/);
+    if (m) return parseInt(m[1], 10);
+    m = title.match(/第([零一二三四五六七八九十百]+)[章回篇节辑卷部]/);
+    if (m) {
+      let n = 0, cur = 0;
+      for (const ch of m[1]) {
+        const v = cn[ch];
+        if (v === 10 || v === 100) { n += (cur || 1) * v; cur = 0; }
+        else cur = v;
+      }
+      return n + cur;
+    }
+    m = title.match(/#([0-9]+)/) || title.match(/([0-9]+)\s*$/);
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  const sortByChapter = () =>
+    setFiles(
+      files().map((f) => ({
+        ...f,
+        rows: [...f.rows].sort((a, b) => chapterNo(a.editTitle) - chapterNo(b.editTitle)),
+      })),
+    );
+
   const selectedCount = () =>
     files().reduce((n, f) => n + f.rows.filter((r) => r.checked).length, 0);
   const selectedChars = () =>
@@ -229,7 +287,7 @@ const Download: Component = () => {
         <textarea
           class="download-links"
           rows={5}
-          placeholder={"贴小说链接，一行一个，可多个。\n如 https://www.1006sd.com/article.php?id=2093"}
+          placeholder={"贴小说链接，一行一个，可多个。\n普通网页，或 Pixiv 系列 / 单篇 / 作者页链接"}
           value={links()}
           onInput={(e) => setLinks(e.currentTarget.value)}
         />
@@ -251,6 +309,19 @@ const Download: Component = () => {
         <p class="muted">
           选择器和正则都留空则自动识别正文。选择器支持书源规则语法（CSS 链 / XPath / @regex:）。
         </p>
+        <div class="toolbar">
+          <span class="muted">
+            Pixiv Cookie：
+            {cookieConfigured() === null ? "未知" : cookieConfigured() ? "已设置" : "未设置（下 Pixiv 需要）"}
+          </span>
+          <input
+            type="password"
+            placeholder="粘贴 PHPSESSID=... 更新"
+            value={cookieInput()}
+            onInput={(e) => setCookieInput(e.currentTarget.value)}
+          />
+          <button onClick={saveCookie}>保存</button>
+        </div>
       </div>
 
       <Show when={error()}>
@@ -265,6 +336,12 @@ const Download: Component = () => {
           共 {files().length} 个文件，已勾 {selectedCount()} 章、约 {selectedChars()} 字。
           按住 ✥ 拖动章节排序或移到另一个文件；点内容片段看全文。
         </p>
+        <div class="row" style={{ "margin-bottom": "8px" }}>
+          <button onClick={() => filterScript("简体")}>只取简体</button>
+          <button onClick={() => filterScript("繁体")}>只取繁体</button>
+          <button onClick={checkAll}>全勾</button>
+          <button onClick={sortByChapter}>按章节号排序</button>
+        </div>
         <For each={files()}>
           {(file, fi) => (
             <div class="card download-file" data-dl-file>
@@ -339,7 +416,9 @@ const Download: Component = () => {
                             title="点击看本章全文"
                             onClick={() => patchRow(fi(), ri(), { expanded: !r.expanded })}
                           >
-                            {r.char_count} 字{r.cached ? " · 缓存" : ""} · {r.snippet}
+                            {r.char_count} 字{r.author ? ` · ${r.author}` : ""}
+                            {r.script ? ` · ${r.script}` : ""}
+                            {r.cached ? " · 缓存" : ""} · {r.snippet}
                             <span class="download-expand">
                               {r.expanded ? "（收起）" : "（点击看全文）"}
                             </span>

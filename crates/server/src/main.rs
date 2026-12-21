@@ -4,6 +4,7 @@ mod chapter_check;
 mod config;
 mod db;
 mod download;
+mod pixiv;
 mod jsonpath;
 mod login_ui;
 mod opds;

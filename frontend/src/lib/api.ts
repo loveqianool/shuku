@@ -303,28 +303,51 @@ export const api = {
     req<{ ok?: boolean }>(`/api/tasks/rebuild-index`, { method: "POST", body: JSON.stringify({ pause_crawl }) }),
   // 解析下载：预览先抓取提取（多链接可能慢，给足超时），确认后入队下载。
   downloadPreview: (urls: string[], selector?: string, regex?: string) =>
-    req<{ items: DownloadPreviewItem[] }>("/api/download/preview", {
+    req<{ groups: DownloadPreviewGroup[]; warnings: string[] }>("/api/download/preview", {
       method: "POST",
       body: JSON.stringify({ urls, selector: selector || undefined, regex: regex || undefined }),
       signal: AbortSignal.timeout(120000),
     }),
   downloadCreate: (job: DownloadJobReq) =>
     req<TaskItem>("/api/download", { method: "POST", body: JSON.stringify(job) }),
+  pixivCookieStatus: () => req<{ configured: boolean }>("/api/settings/pixiv"),
+  pixivCookieSet: (cookie: string) =>
+    req<{ configured: boolean }>("/api/settings/pixiv", {
+      method: "POST",
+      body: JSON.stringify({ cookie }),
+    }),
 };
+
+export interface PixivItemRef {
+  novel_id: string;
+  page: number | null;
+}
 
 export interface DownloadPreviewItem {
   url: string;
   ok: boolean;
   title: string;
+  author: string;
   char_count: number;
   snippet: string;
   paragraphs: string[];
   cached: boolean;
   error: string;
+  script: string;
+  checked: boolean;
+  pixiv: PixivItemRef | null;
+}
+
+export interface DownloadPreviewGroup {
+  name: string;
+  rows: DownloadPreviewItem[];
 }
 
 export interface DownloadJobReq {
-  files: { filename: string; items: { url: string; title: string }[] }[];
+  files: {
+    filename: string;
+    items: { url: string; title: string; pixiv?: PixivItemRef | null }[];
+  }[];
   selector?: string;
   regex?: string;
 }

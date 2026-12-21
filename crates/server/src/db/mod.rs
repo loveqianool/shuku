@@ -256,6 +256,13 @@ impl Database {
                 c.execute_batch(
                     "CREATE INDEX IF NOT EXISTS idx_chapter_issues_book ON chapter_issues(book_id)",
                 )?;
+                // Key-value settings (e.g. Pixiv login cookie).
+                c.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS settings (
+                        key   TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )",
+                )?;
                 // Rename books.cover -> books.cover_mime (keeps the MIME
                 // type data). Idempotent: only when the old column exists
                 // and the new one does not; runs before the ALTER loop
@@ -1151,6 +1158,39 @@ impl Database {
                 Ok((expired, overflow))
             })
             .await
+    }
+
+    // ---------- settings ----------
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let key = key.to_string();
+        self.call_db(move |c| {
+            let mut stmt = c.prepare("SELECT value FROM settings WHERE key=?1")?;
+            let mut rows = stmt.query(params![key])?;
+            match rows.next()? {
+                Some(r) => Ok(Some(r.get(0)?)),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    /// Empty value deletes the setting.
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let (key, value) = (key.to_string(), value.to_string());
+        self.call_db(move |c| {
+            if value.trim().is_empty() {
+                c.execute("DELETE FROM settings WHERE key=?1", params![key])?;
+            } else {
+                c.execute(
+                    "INSERT INTO settings(key,value) VALUES(?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     // ---------- tasks ----------

@@ -329,8 +329,18 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
     let spec = ExtractSpec { selector: job.selector.clone(), regex: job.regex.clone() }.normalized();
     // Fetch flat across all files (cache + rate limit shared), then
     // regroup in order.
-    let urls: Vec<String> = files.iter().flat_map(|f| f.items.iter().map(|i| i.url.clone())).collect();
-    let mut results = fetch_many(sched.engine.clone(), urls, spec).await.into_iter();
+    let items: Vec<crate::download::DownloadItem> =
+        files.iter().flat_map(|f| f.items.iter().cloned()).collect();
+    let pixiv_cookie = sched
+        .db
+        .get_setting("pixiv_cookie")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut results = fetch_many(sched.engine.clone(), items, spec, pixiv_cookie)
+        .await
+        .into_iter();
 
     let mut failures: Vec<String> = Vec::new();
     let mut ok_chars = 0usize;
