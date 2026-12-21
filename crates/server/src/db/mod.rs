@@ -1245,6 +1245,20 @@ impl Database {
     }
 
     /// Finish a task: on success `msg` is the human summary stored in
+    /// Live progress note for a running task (shown in the tasks UI).
+    pub async fn set_task_progress(&self, table: &str, id: &str, msg: &str) -> Result<()> {
+        let (table, id, msg) = (table.to_string(), id.to_string(), msg.to_string());
+        let now = chrono::Utc::now().timestamp();
+        self.call_db(move |c| {
+            c.execute(
+                &format!("UPDATE {table} SET result=?1, updated_at=?2 WHERE id=?3"),
+                params![msg, now, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     /// `result` (shown in the tasks UI); on failure it is the error.
     pub async fn finish_task(&self, table: &str, id: &str, ok: bool, msg: &str) -> Result<()> {
         let (table, id, msg) = (table.to_string(), id.to_string(), msg.to_string());

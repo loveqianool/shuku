@@ -317,8 +317,8 @@ async fn fetch_toc_chapters(engine: &Engine, source: &SourceDef, url: &str) -> R
 /// per file so the books appear in the library. Partial failures keep
 /// their slot as a placeholder section and are named in the task
 /// result; only an all-failed job fails the task (retryable).
-async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -> Result<String> {
-    use crate::download::{assemble_txt, fetch_many, sanitize_filename, unique_path, DownloadJob, ExtractSpec};
+async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde_json::Value) -> Result<String> {
+    use crate::download::{assemble_txt, sanitize_filename, unique_path, DownloadJob, ExtractSpec};
     let job: DownloadJob = serde_json::from_value(payload.clone())
         .map_err(|e| anyhow!("bad download payload: {e}"))?;
     let files = job.normalized_files();
@@ -349,9 +349,28 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
             crate::pixiv::set_interval(min, max);
         }
     }
-    let mut results = fetch_many(sched.engine.clone(), items, spec, pixiv_cookie)
-        .await
-        .into_iter();
+    // Fetch one by one so progress (done/total) can be reported live;
+    // site plugins throttle serially anyway.
+    let total_items = items.len();
+    let _ = sched
+        .db
+        .set_task_progress("crawl_tasks", task_id, &format!("下载中 0/{total_items}"))
+        .await;
+    let mut fetched = Vec::with_capacity(total_items);
+    for (i, item) in items.iter().enumerate() {
+        fetched.push(
+            crate::download::fetch_and_extract(&sched.engine, item, &spec, &pixiv_cookie).await,
+        );
+        let _ = sched
+            .db
+            .set_task_progress(
+                "crawl_tasks",
+                task_id,
+                &format!("下载中 {}/{total_items}", i + 1),
+            )
+            .await;
+    }
+    let mut results = fetched.into_iter();
 
     let mut failures: Vec<String> = Vec::new();
     let mut ok_chars = 0usize;
@@ -436,7 +455,7 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
 async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -> Result<String> {
     let payload: serde_json::Value = serde_json::from_str(&task.payload)?;
     if task.r#type == "download" {
-        return process_download(sched, &payload).await;
+        return process_download(sched, &task.id, &payload).await;
     }
     if task.r#type == "check_update" {
         let book_id = payload.get("book_id").and_then(|v| v.as_str()).unwrap_or("");

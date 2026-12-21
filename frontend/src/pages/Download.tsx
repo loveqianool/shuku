@@ -57,6 +57,7 @@ const Download: Component = () => {
   const [regex, setRegex] = createSignal("");
   const [files, setFiles] = createSignal<FileGroup[]>([]);
   const [busy, setBusy] = createSignal<"" | "preview" | "download">("");
+  const [numberChapters, setNumberChapters] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
   const [drag, setDrag] = createSignal<DragState | null>(null);
@@ -427,17 +428,15 @@ const Download: Component = () => {
       const groups = files().map((f) => ({ ...f, sections: [...f.sections] }));
       const [source] = groups.splice(d.from, 1);
       const targetIdx = d.over > d.from ? d.over - 1 : d.over;
-      const incoming =
-        source.sections.length === 1 && !source.sections[0].subtitle.trim()
-          ? [{ ...source.sections[0], subtitle: source.name }]
-          : source.sections;
+      // Subtitles are manual only: never auto-fill from the file name.
+      const incoming = source.sections;
       // Drop the target's leading empty unnamed section when merging in.
       const existing = groups[targetIdx].sections.filter(
         (sec) => sec.rows.length > 0 || sec.subtitle.trim(),
       );
       groups[targetIdx] = { ...groups[targetIdx], sections: [...existing, ...incoming] };
       setFiles(groups);
-      setMessage("已合并为副标题。改文件名后下载，就是一个文件多部。");
+      setMessage("已合并到同一文件。副标题需要的话手动填。");
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -510,7 +509,10 @@ const Download: Component = () => {
           window.clearInterval(pollTimer);
           setBusy("");
           setError(task.error || "下载失败，可在任务页重试。");
-        } else if (tries > 300) {
+        } else if (task.result) {
+          setMessage(`正在下载… ${task.result}`);
+        }
+        if (task.status !== "done" && task.status !== "failed" && tries > 900) {
           window.clearInterval(pollTimer);
           setBusy("");
           setMessage("下载还在进行，去任务页看进度。");
@@ -526,27 +528,39 @@ const Download: Component = () => {
       .map((f) => ({
         filename: f.name.trim(),
         sections: f.sections
-          .map((sec) => ({
-            subtitle: sec.subtitle.trim(),
-            items: sec.rows.flatMap((r) => {
-              if (r.pages.length > 0) {
-                const chosen = r.pages.filter((pg) => pg.checked);
-                return chosen.map((pg) => ({
-                  url: r.url,
-                  // One page chosen: plain chapter title; several:
-                  // keep the page label so headings stay distinct.
-                  title:
-                    chosen.length === 1
-                      ? r.editTitle.trim()
-                      : `${r.editTitle.trim()}（${pg.label}）`,
-                  pixiv: pg.pixiv,
-                }));
-              }
-              return r.checked
-                ? [{ url: r.url, title: r.editTitle.trim(), pixiv: r.pixiv, cool18: r.cool18 }]
-                : [];
-            }),
-          }))
+          .map((sec) => {
+            // Optional 第X章 numbering follows the arranged order,
+            // restarting under each subtitle.
+            let n = 0;
+            const prefix = () => (numberChapters() ? `第${++n}章 ` : "");
+            return {
+              subtitle: sec.subtitle.trim(),
+              items: sec.rows.flatMap((r) => {
+                if (r.pages.length > 0) {
+                  const chosen = r.pages.filter((pg) => pg.checked);
+                  if (chosen.length === 0) return [];
+                  const head = prefix() + r.editTitle.trim();
+                  return chosen.map((pg) => ({
+                    url: r.url,
+                    // One page chosen: plain chapter title; several:
+                    // keep the page label so headings stay distinct.
+                    title: chosen.length === 1 ? head : `${head}（${pg.label}）`,
+                    pixiv: pg.pixiv,
+                  }));
+                }
+                return r.checked
+                  ? [
+                      {
+                        url: r.url,
+                        title: prefix() + r.editTitle.trim(),
+                        pixiv: r.pixiv,
+                        cool18: r.cool18,
+                      },
+                    ]
+                  : [];
+              }),
+            };
+          })
           .filter((sec) => sec.items.length > 0),
       }))
       .filter((f) => f.sections.length > 0);
@@ -703,7 +717,7 @@ const Download: Component = () => {
         <p class="muted">
           共 {files().length} 个文件，已勾 {selectedCount()} 章、约 {selectedChars()} 字。
           按住 ✥ 拖动章节排序或跨副标题/文件移动；把整个文件拖到另一个文件上，
-          它就变成对方的副标题；点内容片段看全文。
+          它就并入对方文件；点内容片段看全文。
         </p>
         <div class="row" style={{ "margin-bottom": "8px" }}>
           <button disabled={busy() !== ""} onClick={loadAll}>
@@ -711,6 +725,14 @@ const Download: Component = () => {
           </button>
           <button onClick={checkAll}>全勾</button>
           <button onClick={sortByChapter}>按章节号排序</button>
+          <label class="download-number-toggle">
+            <input
+              type="checkbox"
+              checked={numberChapters()}
+              onChange={(e) => setNumberChapters(e.currentTarget.checked)}
+            />
+            按排序加第X章
+          </label>
         </div>
         <For each={files()}>
           {(file, fi) => (
@@ -726,7 +748,7 @@ const Download: Component = () => {
               <div class="download-file-head">
                 <span
                   class="download-handle"
-                  title="拖到另一个文件上，变成它的副标题"
+                  title="拖到另一个文件上，合并为一个文件"
                   onPointerDown={(e) => startFileDrag(e, fi())}
                 >
                   ✥
