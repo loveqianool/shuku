@@ -338,6 +338,14 @@ async fn process_download(sched: &Arc<Scheduler>, payload: &serde_json::Value) -
         .ok()
         .flatten()
         .unwrap_or_default();
+    if let (Ok(Some(min)), Ok(Some(max))) = (
+        sched.db.get_setting("pixiv_interval_min_ms").await,
+        sched.db.get_setting("pixiv_interval_max_ms").await,
+    ) {
+        if let (Ok(min), Ok(max)) = (min.parse::<u64>(), max.parse::<u64>()) {
+            crate::pixiv::set_interval(min, max);
+        }
+    }
     let mut results = fetch_many(sched.engine.clone(), items, spec, pixiv_cookie)
         .await
         .into_iter();

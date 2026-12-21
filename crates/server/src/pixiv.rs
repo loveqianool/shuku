@@ -120,11 +120,35 @@ fn headers(cookie: &str) -> HashMap<String, String> {
     h
 }
 
-/// Pixiv requests are serialized at one per 1.5s, no burst: the
-/// generic engine bucket (2/s, burst 5) is too fast for a logged-in
-/// account downloading whole series — that invites rate-limit bans.
-/// Cache hits never reach here, so re-preview/re-download stay fast.
-const PIXIV_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Pixiv requests are serialized with a random interval (default
+/// 3-5s, configurable in settings): the generic engine bucket (2/s,
+/// burst 5) is too fast for a logged-in account downloading whole
+/// series — that invites rate-limit bans. A fixed interval is itself
+/// a bot signature, hence random. Cache hits never reach here, so
+/// re-preview/re-download stay fast.
+static INTERVAL_MS: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((3000, 5000));
+
+pub fn set_interval(min_ms: u64, max_ms: u64) {
+    let min = min_ms.min(60_000);
+    let max = max_ms.min(60_000).max(min);
+    *INTERVAL_MS.lock().unwrap_or_else(|e| e.into_inner()) = (min, max);
+}
+
+pub fn interval_ms() -> (u64, u64) {
+    *INTERVAL_MS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn random_interval() -> std::time::Duration {
+    let (min, max) = interval_ms();
+    if max <= min {
+        return std::time::Duration::from_millis(min);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    std::time::Duration::from_millis(min + nanos % (max - min + 1))
+}
 
 async fn throttle() {
     static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -135,7 +159,7 @@ async fn throttle() {
             Some(t) if t > now => t,
             _ => now,
         };
-        *next = Some(slot + PIXIV_MIN_INTERVAL);
+        *next = Some(slot + random_interval());
         slot.duration_since(now)
     };
     if !wait.is_zero() {

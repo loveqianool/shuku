@@ -306,16 +306,20 @@ export const api = {
     req<{ groups: DownloadPreviewGroup[]; warnings: string[] }>("/api/download/preview", {
       method: "POST",
       body: JSON.stringify({ urls, selector: selector || undefined, regex: regex || undefined }),
-      signal: AbortSignal.timeout(120000),
+      // Pixiv series previews fetch chapters at a throttled pace.
+      signal: AbortSignal.timeout(600000),
     }),
   downloadCreate: (job: DownloadJobReq) =>
     req<TaskItem>("/api/download", { method: "POST", body: JSON.stringify(job) }),
-  pixivCookieStatus: () => req<{ configured: boolean }>("/api/settings/pixiv"),
-  pixivCookieSet: (cookie: string) =>
-    req<{ configured: boolean }>("/api/settings/pixiv", {
-      method: "POST",
-      body: JSON.stringify({ cookie }),
-    }),
+  pixivCookieStatus: () =>
+    req<{ configured: boolean; interval_min_s: number; interval_max_s: number }>(
+      "/api/settings/pixiv",
+    ),
+  pixivCookieSet: (body: { cookie?: string; interval_min_s?: number; interval_max_s?: number }) =>
+    req<{ configured: boolean; interval_min_s: number; interval_max_s: number }>(
+      "/api/settings/pixiv",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
 };
 
 export interface PixivItemRef {

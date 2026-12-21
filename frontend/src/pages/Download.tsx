@@ -38,19 +38,31 @@ const Download: Component = () => {
   const [drag, setDrag] = createSignal<DragState | null>(null);
   const [cookieConfigured, setCookieConfigured] = createSignal<boolean | null>(null);
   const [cookieInput, setCookieInput] = createSignal("");
+  const [intervalMin, setIntervalMin] = createSignal("3");
+  const [intervalMax, setIntervalMax] = createSignal("5");
   onMount(async () => {
     try {
-      setCookieConfigured((await api.pixivCookieStatus()).configured);
+      const r = await api.pixivCookieStatus();
+      setCookieConfigured(r.configured);
+      setIntervalMin(String(r.interval_min_s));
+      setIntervalMax(String(r.interval_max_s));
     } catch {
       setCookieConfigured(null);
     }
   });
   const saveCookie = async () => {
     try {
-      const r = await api.pixivCookieSet(cookieInput().trim());
+      const body: { cookie?: string; interval_min_s?: number; interval_max_s?: number } = {
+        interval_min_s: parseFloat(intervalMin()) || 0,
+        interval_max_s: parseFloat(intervalMax()) || 0,
+      };
+      if (cookieInput().trim()) body.cookie = cookieInput().trim();
+      const r = await api.pixivCookieSet(body);
       setCookieConfigured(r.configured);
+      setIntervalMin(String(r.interval_min_s));
+      setIntervalMax(String(r.interval_max_s));
       setCookieInput("");
-      setMessage(r.configured ? "Pixiv Cookie 已保存。" : "Pixiv Cookie 已清除。");
+      setMessage(`已保存：Pixiv 请求间隔 ${r.interval_min_s}–${r.interval_max_s} 秒随机。`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -319,6 +331,24 @@ const Download: Component = () => {
             placeholder="粘贴 PHPSESSID=... 更新"
             value={cookieInput()}
             onInput={(e) => setCookieInput(e.currentTarget.value)}
+          />
+          <span class="muted">请求间隔（秒，随机）</span>
+          <input
+            type="number"
+            min="0"
+            step="0.5"
+            style={{ width: "64px" }}
+            value={intervalMin()}
+            onInput={(e) => setIntervalMin(e.currentTarget.value)}
+          />
+          <span class="muted">–</span>
+          <input
+            type="number"
+            min="0"
+            step="0.5"
+            style={{ width: "64px" }}
+            value={intervalMax()}
+            onInput={(e) => setIntervalMax(e.currentTarget.value)}
           />
           <button onClick={saveCookie}>保存</button>
         </div>

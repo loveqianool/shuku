@@ -861,6 +861,7 @@ async fn download_preview(
         .ok()
         .flatten()
         .unwrap_or_default();
+    load_pixiv_interval(&s).await;
     let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
 
     let mut groups: Vec<PreviewGroup> = Vec::new();
@@ -947,6 +948,22 @@ async fn download_preview(
     Ok(Json(json!({ "groups": groups, "warnings": warnings })))
 }
 
+async fn load_pixiv_interval(s: &AppState) {
+    let get = |key: &'static str| async move {
+        s.db.get_setting(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    if let (Some(min), Some(max)) = (
+        get("pixiv_interval_min_ms").await,
+        get("pixiv_interval_max_ms").await,
+    ) {
+        crate::pixiv::set_interval(min, max);
+    }
+}
+
 async fn pixiv_cookie_status(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     let configured = s
         .db
@@ -956,23 +973,43 @@ async fn pixiv_cookie_status(State(s): State<AppState>) -> ApiResult<Json<Value>
         .flatten()
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
-    Ok(Json(json!({ "configured": configured })))
+    load_pixiv_interval(&s).await;
+    let (min_ms, max_ms) = crate::pixiv::interval_ms();
+    Ok(Json(json!({
+        "configured": configured,
+        "interval_min_s": min_ms as f64 / 1000.0,
+        "interval_max_s": max_ms as f64 / 1000.0,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct PixivCookieReq {
-    pub cookie: String,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub interval_min_s: Option<f64>,
+    #[serde(default)]
+    pub interval_max_s: Option<f64>,
 }
 
-/// Store the Pixiv login cookie (PHPSESSID=...). Empty clears it.
-/// The value is never returned by any endpoint.
+/// Store the Pixiv login cookie (PHPSESSID=...) and/or the random
+/// request interval range (seconds). Empty cookie clears it; the
+/// cookie value is never returned by any endpoint.
 async fn pixiv_cookie_set(
     State(s): State<AppState>,
     Json(req): Json<PixivCookieReq>,
 ) -> ApiResult<Json<Value>> {
-    let cookie = req.cookie.trim().to_string();
-    s.db.set_setting("pixiv_cookie", &cookie).await?;
-    Ok(Json(json!({ "configured": !cookie.is_empty() })))
+    if let Some(cookie) = &req.cookie {
+        s.db.set_setting("pixiv_cookie", cookie.trim()).await?;
+    }
+    if let (Some(min_s), Some(max_s)) = (req.interval_min_s, req.interval_max_s) {
+        let min_ms = (min_s.max(0.0) * 1000.0) as u64;
+        let max_ms = (max_s.max(0.0) * 1000.0) as u64;
+        s.db.set_setting("pixiv_interval_min_ms", &min_ms.to_string()).await?;
+        s.db.set_setting("pixiv_interval_max_ms", &max_ms.to_string()).await?;
+        crate::pixiv::set_interval(min_ms, max_ms);
+    }
+    pixiv_cookie_status(State(s)).await
 }
 
 /// Queue a download job (crawl queue, type `download`): the worker
