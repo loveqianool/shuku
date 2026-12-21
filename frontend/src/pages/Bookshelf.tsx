@@ -100,6 +100,136 @@ function RecentRow(props: { book: RecentBook; onRemove: (id: string) => void }) 
   );
 }
 
+// 书库一行：左滑露出「重命名 / 删除」两个按钮（删除 = 从磁盘删文件）。
+// 滑过 60px 松手停在展开位，点行收起；没滑够回弹。
+function BookRow(props: {
+  book: Book;
+  onOpen: () => void;
+  onRename: (book: Book) => void;
+  onDelete: (book: Book) => void;
+}) {
+  const OPEN = -176;
+  const [offsetX, setOffsetX] = createSignal(0);
+  const [sliding, setSliding] = createSignal(false);
+  let rowEl: HTMLDivElement | undefined;
+  let startX = 0;
+  let startY = 0;
+  let startOffset = 0;
+  let tracking = false;
+  let isSwipe = false;
+  let suppressClick = false;
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    tracking = true;
+    isSwipe = false;
+    suppressClick = false;
+    startX = e.clientX;
+    startY = e.clientY;
+    startOffset = offsetX();
+    setSliding(false);
+  };
+  const onPointerMove = (e: PointerEvent) => {
+    if (!tracking) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!isSwipe) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+        tracking = false;
+        return;
+      }
+      if (Math.abs(dx) > 12) {
+        isSwipe = true;
+        suppressClick = true;
+        try {
+          rowEl?.setPointerCapture(e.pointerId);
+        } catch {
+          /* 指针已释放 */
+        }
+      }
+    }
+    if (isSwipe) setOffsetX(Math.min(0, Math.max(OPEN, startOffset + dx)));
+  };
+  const onPointerUp = () => {
+    if (!tracking) return;
+    tracking = false;
+    setSliding(true);
+    setOffsetX(offsetX() < OPEN / 2 ? OPEN : 0);
+  };
+  const onPointerCancel = () => {
+    if (!tracking) return;
+    tracking = false;
+    setSliding(true);
+    setOffsetX(startOffset);
+  };
+  const onClick = () => {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
+    if (offsetX() !== 0) {
+      setSliding(true);
+      setOffsetX(0);
+      return;
+    }
+    props.onOpen();
+  };
+  const act = (fn: (book: Book) => void) => {
+    setSliding(true);
+    setOffsetX(0);
+    fn(props.book);
+  };
+
+  return (
+    <div class="book-swipe">
+      <div class="book-swipe-actions">
+        <button class="book-swipe-rename" onClick={() => act(props.onRename)}>
+          重命名
+        </button>
+        <button class="book-swipe-delete" onClick={() => act(props.onDelete)}>
+          删除
+        </button>
+      </div>
+      <div
+        ref={rowEl}
+        class="book-swipe-row"
+        classList={{ sliding: sliding() }}
+        style={{ transform: `translateX(${offsetX()}px)` }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
+        onClick={onClick}
+      >
+        <Show when={props.book.cover_mime}>
+          <img
+            src={`/api/books/${encodeURIComponent(props.book.id)}/cover`}
+            alt=""
+            style={{ height: "56px", width: "40px", "object-fit": "cover", "flex-shrink": "0" }}
+          />
+        </Show>
+        <div style={{ "min-width": "0" }}>
+          <strong>{props.book.title}</strong>
+          <span class="muted"> {props.book.author ?? ""}</span>
+          <Show when={props.book.has_update}>
+            <span class="badge" style={{ background: "#b45309", color: "#fff" }}>
+              {" "}
+              有更新
+            </span>
+          </Show>
+          <div>
+            <span class="badge">{props.book.source ?? "local"}</span>
+            <Show when={props.book.chapter_count != null}>
+              <span class="badge"> {props.book.chapter_count} 章</span>
+            </Show>
+            <For each={props.book.tags ?? []}>{(t) => <span class="badge"> {t}</span>}</For>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const Bookshelf: Component = () => {
   const [q, setQ] = createSignal("");
   const [author, setAuthor] = createSignal("");
@@ -175,6 +305,37 @@ const Bookshelf: Component = () => {
       await api.deleteProgress(id);
     } catch {
       setRecent(prev);
+    }
+  };
+
+  // 左滑删除：从磁盘删文件 + 删记录（确认后执行，不可恢复）。
+  const deleteBookFile = async (book: Book) => {
+    if (!window.confirm(`从磁盘删除《${book.title}》？文件和记录都会删，不能恢复。`)) return;
+    try {
+      await api.deleteBookFile(book.id);
+      setBooks(books().filter((b) => b.id !== book.id));
+      setTotal(Math.max(0, total() - 1));
+      setRecent(recent().filter((r) => r.id !== book.id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // 左滑重命名：改磁盘文件名（扩展名保留），书名跟着变。
+  const renameBook = async (book: Book) => {
+    const current = (book.path ?? "").split(/[\\/]/).pop() || book.title;
+    const name = window.prompt("新文件名（扩展名自动保留）", current);
+    if (!name || name.trim() === current) return;
+    try {
+      const res = await api.renameBook(book.id, name.trim());
+      setBooks(
+        books().map((b) => (b.id === book.id ? { ...b, title: res.title, path: res.path } : b)),
+      );
+      setRecent(
+        recent().map((r) => (r.id === book.id ? { ...r, title: res.title, path: res.path } : r)),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -341,27 +502,17 @@ const Bookshelf: Component = () => {
               return (
                 <div
                   class="vlist-item"
-                  style={{ position: "absolute", top: "0", left: "0", width: "100%", transform: `translateY(${item.start}px)`, height: `${item.size}px`, display: "flex", gap: "8px", "align-items": "center" }}
-                  onClick={() => {
-                    saveHistory(q());
-                    location.hash = `#/read/${encodeURIComponent(book.id)}`;
-                  }}
+                  style={{ position: "absolute", top: "0", left: "0", width: "100%", transform: `translateY(${item.start}px)`, height: `${item.size}px` }}
                 >
-                  <Show when={book.cover_mime}>
-                    <img src={`/api/books/${encodeURIComponent(book.id)}/cover`} alt="" style={{ height: "56px", width: "40px", "object-fit": "cover", "flex-shrink": "0" }} />
-                  </Show>
-                  <div style={{ "min-width": "0" }}>
-                  <strong>{book.title}</strong>
-                  <span class="muted"> {book.author ?? ""}</span>
-                  <Show when={book.has_update}>
-                    <span class="badge" style={{ "background": "#b45309", "color": "#fff" }}> 有更新</span>
-                  </Show>
-                  <div>
-                    <span class="badge">{book.source ?? "local"}</span>
-                    <Show when={book.chapter_count != null}><span class="badge"> {book.chapter_count} 章</span></Show>
-                    <For each={book.tags ?? []}>{(t) => <span class="badge"> {t}</span>}</For>
-                  </div>
-                  </div>
+                  <BookRow
+                    book={book}
+                    onOpen={() => {
+                      saveHistory(q());
+                      location.hash = `#/read/${encodeURIComponent(book.id)}`;
+                    }}
+                    onRename={renameBook}
+                    onDelete={deleteBookFile}
+                  />
                 </div>
               );
             }}

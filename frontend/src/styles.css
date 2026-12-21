@@ -97,7 +97,8 @@ mark.search-hit-current { background: #dc2626; color: #fff; }
 em { font-style: normal; background: #b58900; color: #fff; border-radius: 2px; padding: 0 1px; }
 
 .vlist { height: 70vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
-.vlist-item { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+.vlist-item { border-bottom: 1px solid var(--border); cursor: pointer; box-sizing: border-box; }
+.book-swipe-row { padding: 10px 12px; box-sizing: border-box; }
 .vlist-item:hover { background: var(--surface2); }
 .recent-row { padding: 6px 2px; border-bottom: 1px solid var(--border); cursor: pointer; }
 .recent-row:last-child { border-bottom: none; }
@@ -108,6 +109,14 @@ em { font-style: normal; background: #b58900; color: #fff; border-radius: 2px; p
 .recent-swipe-bg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: flex-end; background: var(--danger); color: #fff; padding: 0 16px; font-size: 14px; }
 .recent-swipe-row { position: relative; background: var(--surface); touch-action: pan-y; }
 .recent-swipe-row.sliding { transition: transform 0.2s ease-out; }
+/* 书库左滑：露出重命名/删除按钮。行不透明盖住按钮，touch-action 同最近阅读。 */
+.book-swipe { position: relative; overflow: hidden; height: 100%; }
+.book-swipe-actions { position: absolute; top: 0; right: 0; bottom: 0; display: flex; }
+.book-swipe-actions button { width: 88px; border: none; color: #fff; font-size: 14px; cursor: pointer; }
+.book-swipe-rename { background: #b45309; }
+.book-swipe-delete { background: var(--danger); }
+.book-swipe-row { position: relative; height: 100%; display: flex; gap: 8px; align-items: center; background: var(--bg); touch-action: pan-y; }
+.book-swipe-row.sliding { transition: transform 0.2s ease-out; }
 
 /* 阅读页 */
 .reader { max-width: 720px; margin: 0 auto; }

@@ -19,6 +19,7 @@ export interface Book {
   has_update?: boolean;
   last_update_check?: number;
   cover_mime?: string;
+  path?: string;
   updated_at?: string;
   tags?: string[];
   [k: string]: unknown;
@@ -287,6 +288,15 @@ export const api = {
   listDuplicates: () => req<DuplicateGroup[]>("/api/books/duplicates"),
   deleteBook: (id: string) =>
     req<{ deleted: boolean }>(`/api/books/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  deleteBookFile: (id: string) =>
+    req<{ deleted: boolean }>(`/api/books/${encodeURIComponent(id)}?delete_file=true`, {
+      method: "DELETE",
+    }),
+  renameBook: (id: string, name: string) =>
+    req<{ ok: boolean; title: string; path: string }>(
+      `/api/books/${encodeURIComponent(id)}/rename`,
+      { method: "POST", body: JSON.stringify({ name }) },
+    ),
   addReadingTime: (id: string, seconds: number) =>
     req<{ ok: boolean }>(`/api/books/${encodeURIComponent(id)}/reading-time`, { method: "POST", body: JSON.stringify({ seconds }) }),
   readingStats: () => req<ReadingStats>("/api/stats"),

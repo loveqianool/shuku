@@ -903,6 +903,39 @@ impl Database {
             .await
     }
 
+    /// Point a book row at a renamed file (id stays: progress,
+    /// bookmarks and tags keep working; the scanner matches by path).
+    pub async fn update_book_path_title(&self, id: &str, path: &str, title: &str) -> Result<()> {
+        let (id, path, title) = (id.to_string(), path.to_string(), title.to_string());
+        let now = chrono::Utc::now().timestamp();
+        self.call_db(move |c| {
+            c.execute(
+                "UPDATE books SET path=?1, title=?2, updated_at=?3 WHERE id=?4",
+                params![path, title, now, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Delete other rows pointing at the same path (a watcher scan can
+    /// race a rename and publish the renamed file under a fresh id).
+    /// Returns the deleted ids for index cleanup.
+    pub async fn delete_books_by_path_except(&self, path: &str, keep_id: &str) -> Result<Vec<String>> {
+        let (path, keep_id) = (path.to_string(), keep_id.to_string());
+        self.call_db(move |c| {
+            let mut stmt = c.prepare("SELECT id FROM books WHERE path=?1 AND id<>?2")?;
+            let ids: Vec<String> = stmt
+                .query_map(params![path, keep_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in &ids {
+                c.execute("DELETE FROM books WHERE id=?1", params![id])?;
+            }
+            Ok(ids)
+        })
+        .await
+    }
+
     /// Groups of books sharing the exact same title + author, each with
     /// more than one book. Groups are ordered by title; within a group
     /// the most complete copy (most chapters, then largest size) comes

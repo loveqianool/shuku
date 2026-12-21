@@ -185,6 +185,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/books/duplicates", get(list_duplicates))
         .route("/api/books/recent", get(list_recent_books))
         .route("/api/books/{id}", get(get_book).delete(delete_book))
+        .route("/api/books/{id}/rename", post(rename_book))
         .route("/api/books/{id}/chapters", get(list_chapters))
         .route("/api/books/{id}/chapters/{idx}", get(get_chapter))
         .route("/api/books/{id}/matches", get(list_book_matches))
@@ -324,8 +325,30 @@ async fn list_duplicates(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     Ok(Json(json!(groups)))
 }
 
-async fn delete_book(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    let _book = s.db.get_book(&id).await?.ok_or_else(|| ApiError::not_found(format!("book not found: {id}")))?;
+#[derive(Debug, Deserialize)]
+pub struct DeleteBookQuery {
+    pub delete_file: Option<bool>,
+}
+
+async fn delete_book(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteBookQuery>,
+) -> ApiResult<Json<Value>> {
+    let book = s.db.get_book(&id).await?.ok_or_else(|| ApiError::not_found(format!("book not found: {id}")))?;
+    // Disk deletion first: if it fails, the record stays so the user
+    // can see and retry instead of an orphaned file.
+    if q.delete_file.unwrap_or(false) {
+        if let Some(path) = &book.path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(ApiError::bad_request(format!("删除文件失败：{e}")));
+                }
+            }
+        }
+    }
     let deleted = s.db.delete_book(&id).await?;
     if deleted {
         // Index + files are best-effort: the DB row is already gone, so
@@ -360,6 +383,62 @@ async fn delete_book(State(s): State<AppState>, Path(id): Path<String>) -> ApiRe
         }
     }
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameBookReq {
+    pub name: String,
+}
+
+/// Rename a local book's file on disk (same directory, extension
+/// kept). The book id stays, so progress/bookmarks/tags survive.
+async fn rename_book(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameBookReq>,
+) -> ApiResult<Json<Value>> {
+    let book = s.db.get_book(&id).await?.ok_or_else(|| ApiError::not_found(format!("book not found: {id}")))?;
+    let Some(path) = book.path.clone() else {
+        return Err(ApiError::bad_request("只有本地文件可以重命名"));
+    };
+    let old_path = std::path::PathBuf::from(&path);
+    let ext = old_path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // New name: basename only, no path tricks; extension forced.
+    let raw = req.name.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let stem = if !ext.is_empty() && raw.to_ascii_lowercase().ends_with(&format!(".{}", ext.to_ascii_lowercase())) {
+        raw[..raw.len() - ext.len() - 1].trim()
+    } else {
+        raw
+    };
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(ApiError::bad_request("新文件名不能为空"));
+    }
+    let file_name = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
+    let new_path = old_path.with_file_name(&file_name);
+    if new_path == old_path {
+        return Ok(Json(json!({ "ok": true, "title": book.title, "path": path })));
+    }
+    if new_path.exists() {
+        return Err(ApiError::bad_request(format!("已存在同名文件：{file_name}")));
+    }
+    std::fs::rename(&old_path, &new_path)
+        .map_err(|e| ApiError::bad_request(format!("重命名失败：{e}")))?;
+    let new_path_str = new_path.to_string_lossy().into_owned();
+    s.db.update_book_path_title(&id, &new_path_str, stem).await?;
+    // A watcher scan may have raced us and published the renamed file
+    // under a fresh id; drop that duplicate row + its index docs.
+    if let Ok(dupes) = s.db.delete_books_by_path_except(&new_path_str, &id).await {
+        for dupe in dupes {
+            if let Ok(id_num) = dupe.parse::<u64>() {
+                let search = s.search.clone();
+                let _ = tokio::task::spawn_blocking(move || search.delete_book(id_num)).await;
+            }
+        }
+    }
+    Ok(Json(json!({ "ok": true, "title": stem, "path": new_path_str })))
 }
 
 async fn list_chapters(State(s): State<AppState>, Path(id): Path<String>, Query(q): Query<PageQuery>) -> ApiResult<Json<Value>> {
