@@ -65,8 +65,9 @@
 - `GET/POST/DELETE /api/books/:id/tags`；`GET /api/tags`
 
 ## 解析下载
-- `POST /api/download/preview` `{urls[], selector?, regex?}` — 逐链接抓取提取，返回 `{items:[{url, ok, title, char_count, snippet, error}]}`；选择器为书源规则语法（CSS 链/XPath/@regex:），正则取第 1 捕获组，都空则自动识别正文块；urls 1..=50
-- `POST /api/download` `{items:[{url, title}], selector?, regex?, filename, merge}` — 入队 crawl 任务 `download`：抓取后写 txt 到书库目录（重名自动加序号、不覆盖）并触发扫描；`merge:true` 合并一个文件，`false` 每项一个文件；部分失败保留占位段并在任务 `result` 点名，全部失败任务才失败
+- `POST /api/download/preview` `{urls[], selector?, regex?}` — 返回 `{groups:[{name, rows:[{url, ok, title, author, char_count, snippet, paragraphs, cached, error, script, checked, pixiv}]}], warnings[]}`：一级文件、二级章节；普通网页链接共一组（选择器为书源规则语法 CSS 链/XPath/@regex:，正则取第 1 捕获组，都空则自动识别正文块；原始换行保留不合并）；Pixiv 链接（系列 `/novel/series/{id}`、单篇 `/novel/show.php?id=`、作者页 `/users/{id}/novels`）按书分组，繁简分页逐页成行并标 `script`，链接带 `#N` 默认只勾第 N 页，多链接重复章节自动去重；提取结果按「链接+选择器+正则」缓存 30 分钟，预览与下载共用；urls 1..=50
+- `POST /api/download` `{files:[{filename, items:[{url, title, pixiv?}]}], selector?, regex?}` — 入队 crawl 任务 `download`：每组写一个 txt 到书库目录（重名自动加序号、不覆盖）并触发扫描；旧扁平格式 `{items, filename, merge}` 仍兼容；部分失败保留占位段并在任务 `result` 点名，全部失败任务才失败；章节 1..=300
+- `GET /api/settings/pixiv` → `{configured}`；`POST /api/settings/pixiv` `{cookie}` — 存 Pixiv 登录 Cookie（`PHPSESSID=...`，空字符串清除），值永不回传；Pixiv 抓取必须带 Cookie，过期时预览/下载明确报错
 
 ## 任务
 - `GET /api/tasks?type=scan|crawl&status=` — 两套队列分别查；任务含 `result` 成功摘要与 `error` 失败原因
