@@ -29,12 +29,14 @@ interface Row extends Omit<DownloadPreviewItem, "pages"> {
 interface Section {
   key: number;
   subtitle: string;
+  collapsed: boolean;
   rows: Row[];
 }
 
 interface FileGroup {
   key: number;
   name: string;
+  collapsed: boolean;
   sections: Section[];
 }
 
@@ -120,10 +122,12 @@ const Download: Component = () => {
         res.groups.map((g) => ({
           key: nextKey++,
           name: g.name,
+          collapsed: false,
           sections: [
             {
               key: nextKey++,
               subtitle: "",
+              collapsed: false,
               rows: g.rows.map((i) => ({
                 ...i,
                 editTitle: i.title,
@@ -284,7 +288,12 @@ const Download: Component = () => {
   const addFile = () =>
     setFiles([
       ...files(),
-      { key: nextKey++, name: "", sections: [{ key: nextKey++, subtitle: "", rows: [] }] },
+      {
+        key: nextKey++,
+        name: "",
+        collapsed: false,
+        sections: [{ key: nextKey++, subtitle: "", collapsed: false, rows: [] }],
+      },
     ]);
 
   const removeFile = (fi: number) => setFiles(files().filter((_, i) => i !== fi));
@@ -293,7 +302,10 @@ const Download: Component = () => {
     setFiles(
       files().map((f, i) =>
         i === fi
-          ? { ...f, sections: [...f.sections, { key: nextKey++, subtitle: "", rows: [] }] }
+          ? {
+              ...f,
+              sections: [...f.sections, { key: nextKey++, subtitle: "", collapsed: false, rows: [] }],
+            }
           : f,
       ),
     );
@@ -327,6 +339,7 @@ const Download: Component = () => {
     let bestDist = Infinity;
     containers.forEach((el, idx) => {
       const r = el.getBoundingClientRect();
+      if (r.height === 0) return; // collapsed away
       const dist = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
       if (dist < bestDist) {
         bestDist = dist;
@@ -445,6 +458,7 @@ const Download: Component = () => {
       let bestDist = Infinity;
       containers.forEach((el, idx) => {
         const r = el.getBoundingClientRect();
+        if (r.height === 0) return; // collapsed away
         const dist = ev.clientY < r.top ? r.top - ev.clientY : ev.clientY > r.bottom ? ev.clientY - r.bottom : 0;
         if (dist < bestDist) {
           bestDist = dist;
@@ -466,7 +480,7 @@ const Download: Component = () => {
       const [moved] = groups[d.fromFile].sections.splice(d.fromSection, 1);
       if (!moved) return;
       if (groups[d.fromFile].sections.length === 0) {
-        groups[d.fromFile].sections.push({ key: nextKey++, subtitle: "", rows: [] });
+        groups[d.fromFile].sections.push({ key: nextKey++, subtitle: "", collapsed: false, rows: [] });
       }
       let insertAt = d.overIdx;
       if (d.overFile === d.fromFile && d.fromSection < insertAt) insertAt -= 1;
@@ -716,6 +730,13 @@ const Download: Component = () => {
                 >
                   ✥
                 </span>
+                <button
+                  class="download-collapse"
+                  title={file.collapsed ? "展开" : "收起"}
+                  onClick={() => patchFile(fi(), { collapsed: !file.collapsed })}
+                >
+                  {file.collapsed ? "▸" : "▾"}
+                </button>
                 <span class="download-file-icon">📄</span>
                 <input
                   class="download-filename"
@@ -735,6 +756,7 @@ const Download: Component = () => {
                   ✕
                 </button>
               </div>
+              <Show when={!file.collapsed}>
               <For each={file.sections}>
                 {(section, si) => (
                   <>
@@ -765,6 +787,15 @@ const Download: Component = () => {
                       >
                         ✥
                       </span>
+                      <button
+                        class="download-collapse"
+                        title={section.collapsed ? "展开" : "收起"}
+                        onClick={() =>
+                          patchSection(fi(), si(), { collapsed: !section.collapsed })
+                        }
+                      >
+                        {section.collapsed ? "▸" : "▾"}
+                      </button>
                       <input
                         class="download-subtitle"
                         placeholder="副标题（可空，如 第一部）"
@@ -785,6 +816,7 @@ const Download: Component = () => {
                         </button>
                       </Show>
                     </div>
+                    <Show when={!section.collapsed}>
                     <Show when={section.rows.length === 0}>
                       <p class="muted download-empty">把章节拖到这里</p>
                     </Show>
@@ -934,6 +966,7 @@ const Download: Component = () => {
                     >
                       <div class="download-drop-line" />
                     </Show>
+                    </Show>
                     </div>
                     <Show
                       when={
@@ -951,6 +984,7 @@ const Download: Component = () => {
               <div class="row" style={{ "margin-top": "6px" }}>
                 <button onClick={() => addSection(fi())}>＋ 新增副标题</button>
               </div>
+              </Show>
             </div>
           )}
         </For>

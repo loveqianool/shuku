@@ -56,6 +56,7 @@ pre { background: var(--surface); border: 1px solid var(--border); border-radius
 .download-filename { flex: 1; min-width: 0; font-weight: 600; }
 .download-file-meta { white-space: nowrap; font-size: 13px; }
 .download-file .download-row { margin-left: 36px; }
+.download-collapse { background: none; border: none; cursor: pointer; padding: 2px 4px; font-size: 14px; color: var(--muted, #888); }
 .download-page-row { margin-left: 54px; display: flex; gap: 8px; align-items: flex-start; padding: 6px 0; border-bottom: 1px dashed var(--border); }
 .download-page-label { font-weight: 600; white-space: nowrap; }
 .download-section { margin-left: 18px; }
