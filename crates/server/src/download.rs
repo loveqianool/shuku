@@ -224,21 +224,15 @@ fn guess_title(doc: &Html) -> String {
     String::new()
 }
 
-/// Drop nav/ad lines and merge hard-wrapped lines back into paragraphs.
-/// Sites like 1006sd wrap story lines mid-sentence with <br>; a line
-/// that does not end a sentence continues into the next one. Headings
-/// never merge in either direction.
-/// Collapse markup whitespace junk inside a paragraph (the tabs/newlines
+/// Collapse markup whitespace junk inside a line (the tabs/newlines
 /// between HTML elements that the block walker accumulates): tabs and
-/// CRs become spaces, newlines vanish (CJK lines join cleanly), ASCII
-/// space runs collapse to one. Full-width spaces (paragraph indent in
-/// some novels) are preserved.
+/// CRs become spaces, ASCII space runs collapse to one. Full-width
+/// spaces (paragraph indent in some novels) are preserved.
 fn normalize_ws(p: &str) -> String {
     let mut out = String::with_capacity(p.len());
     let mut last_space = false;
     for c in p.chars() {
         match c {
-            '\n' => {}
             '\t' | '\r' | ' ' => {
                 if !last_space && !out.is_empty() {
                     out.push(' ');
@@ -254,6 +248,9 @@ fn normalize_ws(p: &str) -> String {
     out.trim().to_string()
 }
 
+/// Drop nav/ad lines, keep the page's own line breaks untouched.
+/// Downloading is faithful capture: hard-wrapped lines stay separate
+/// in the preview and in the txt; the reader reflows at read time.
 pub fn clean_paragraphs(raw: Vec<String>) -> Vec<String> {
     const NAV_HINTS: &[&str] = &[
         "上一章",
@@ -268,79 +265,15 @@ pub fn clean_paragraphs(raw: Vec<String>) -> Vec<String> {
         "相关阅读",
         "点击收藏",
     ];
-    let lines: Vec<String> = raw
-        .into_iter()
-        .map(|p| normalize_ws(&p))
+    raw.into_iter()
+        .flat_map(|p| {
+            p.split('\n')
+                .map(normalize_ws)
+                .collect::<Vec<_>>()
+        })
         .filter(|p| !p.is_empty())
         .filter(|p| !(p.chars().count() < 30 && NAV_HINTS.iter().any(|h| p.contains(h))))
-        .collect();
-    merge_wrapped_lines(lines)
-}
-
-fn is_heading(line: &str) -> bool {
-    let n = line.chars().count();
-    if n > 60 {
-        return false;
-    }
-    let t = line.trim();
-    if ["序章", "楔子", "番外", "尾声", "后记", "前言", "引子"]
-        .iter()
-        .any(|h| t.starts_with(h))
-    {
-        return true;
-    }
-    // 第X章/节/回/篇/辑/卷/部, with Chinese or Arabic numerals.
-    if let Some(rest) = t.strip_prefix('第') {
-        let mut chars = rest.chars();
-        let mut saw_num = false;
-        for c in chars.by_ref() {
-            if c.is_ascii_digit() || "一二三四五六七八九十百千零〇两".contains(c) {
-                saw_num = true;
-            } else {
-                return saw_num && "章节回篇辑卷部".contains(c);
-            }
-        }
-    }
-    false
-}
-
-fn ends_sentence(line: &str) -> bool {
-    matches!(
-        line.trim_end().chars().last(),
-        Some(
-            '。' | '！'
-                | '？'
-                | '…'
-                | '」'
-                | '』'
-                | '）'
-                | ')'
-                | '】'
-                | '.'
-                | '!'
-                | '?'
-                | '~'
-                | '～'
-                | '"'
-                | '”'
-        )
-    )
-}
-
-fn merge_wrapped_lines(lines: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in lines {
-        let merge = match out.last() {
-            Some(prev) => !is_heading(prev) && !is_heading(&line) && !ends_sentence(prev),
-            None => false,
-        };
-        if merge {
-            out.last_mut().unwrap().push_str(&line);
-        } else {
-            out.push(line);
-        }
-    }
-    out
+        .collect()
 }
 
 /// Make a user-supplied name safe to write inside the books dir:
@@ -642,18 +575,29 @@ mod tests {
     }
 
     #[test]
-    fn selector_extracts_and_merges_wrapped_lines() {
+    fn selector_extracts_and_keeps_line_breaks() {
         let spec = ExtractSpec {
             selector: Some("article.text-body".into()),
             regex: None,
         };
         let page = extract_page(PAGE_1006, &base(), &spec).unwrap();
         assert_eq!(page.title, "（一）");
-        // Hard-wrapped lines merged into one paragraph.
+        // Original <br> line breaks are preserved, never merged:
+        // "作者：Allen" and "2010年发表" stay separate lines, and a
+        // sentence hard-wrapped mid-way stays two lines.
+        assert!(
+            page.paragraphs.iter().any(|p| p == "作者：Allen"),
+            "paragraphs: {:?}",
+            page.paragraphs
+        );
         assert!(
             page.paragraphs
                 .iter()
-                .any(|p| p.contains("感受夏天阳光的味道")),
+                .any(|p| p.ends_with("感受夏天"))
+                && page
+                    .paragraphs
+                    .iter()
+                    .any(|p| p.starts_with("阳光的味道")),
             "paragraphs: {:?}",
             page.paragraphs
         );
@@ -729,13 +673,13 @@ mod tests {
             ("第二章 继续".into(), vec!["正文三。".into()]),
         ]);
         assert!(txt.starts_with("第一章 开始\n\n正文一。\n正文二。\n\n第二章 继续\n\n正文三。\n"));
-        // Nav lines dropped, headings never merged.
+        // Nav lines dropped; line breaks preserved as-is.
         let cleaned = clean_paragraphs(vec![
             "第一章 开始".into(),
             "上一章 下一章 返回目录".into(),
             "他走进房间".into(),
             "看见了她。".into(),
         ]);
-        assert_eq!(cleaned, vec!["第一章 开始", "他走进房间看见了她。"]);
+        assert_eq!(cleaned, vec!["第一章 开始", "他走进房间", "看见了她。"]);
     }
 }
