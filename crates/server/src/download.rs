@@ -60,14 +60,16 @@ pub fn extract_page(html: &str, base: &Url, spec: &ExtractSpec) -> Result<Extrac
         ));
     }
     let title = guess_title(&doc);
-    // The heading is written separately in the txt; drop a first
-    // paragraph that merely repeats it (h2 inside the content block).
+    // The heading is written separately in the txt; strip it from a
+    // first paragraph that repeats it (h2 inside the content block,
+    // sometimes glued to the author line by wrapped-line merging).
     if !title.is_empty() {
-        if let Some(first) = paragraphs.first() {
-            if first == &title {
-                paragraphs.remove(0);
+        if let Some(first) = paragraphs.first_mut() {
+            if let Some(rest) = first.strip_prefix(&title) {
+                *first = rest.trim().to_string();
             }
         }
+        paragraphs.retain(|p| !p.is_empty());
     }
     let char_count = paragraphs.iter().map(|p| p.chars().count()).sum();
     Ok(ExtractedPage {
