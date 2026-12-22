@@ -186,9 +186,12 @@ async fn parse_one_file(
     mtime: i64,
     size: i64,
     path_str: &str,
+    known_id: Option<&str>,
 ) -> Option<PublishItem> {
-    let id_num = book_id_for_path(path);
-    let id = id_num.to_string();
+    // A renamed book keeps its original id (progress/bookmarks hang
+    // off it); only brand-new paths get the path-hash id.
+    let id = known_id.map(|s| s.to_string()).unwrap_or_else(|| book_id_for_path(path).to_string());
+    let id_num: u64 = id.parse().unwrap_or_else(|_| book_id_for_path(path));
     let path_clone = path.to_path_buf();
     let parsed = match tokio::task::spawn_blocking(move || parser::parse_book_file(&path_clone)).await {
         Ok(p) => p,
@@ -280,7 +283,7 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
         }
     }
     // Cheap stat pass first (sequential): only changed / new files need work.
-    let mut todo: Vec<(PathBuf, i64, i64, String)> = Vec::new();
+    let mut todo: Vec<(PathBuf, i64, i64, String, Option<String>)> = Vec::new();
     for path in found {
         let mtime = mtime_secs(&path);
         let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
@@ -295,7 +298,8 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
         if !needs_index {
             report.unchanged += 1;
         } else {
-            todo.push((path, mtime, size, path_str));
+            let known_id = known_map.get(&path_str).map(|(id, ..)| id.clone());
+            todo.push((path, mtime, size, path_str, known_id));
         }
     }
     // Parallel pipeline: each file is parsed (spawn_blocking — txt decode +
@@ -350,7 +354,7 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
     });
     let sem = Arc::new(tokio::sync::Semaphore::new(workers));
     let mut set: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    for (path, mtime, size, path_str) in todo {
+    for (path, mtime, size, path_str, known_id) in todo {
         let permit = sem
             .clone()
             .acquire_owned()
@@ -360,7 +364,7 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
         let tx = tx.clone();
         set.spawn(async move {
             let _permit = permit; // held until this file is parsed
-            match parse_one_file(&db, &path, mtime, size, &path_str).await {
+            match parse_one_file(&db, &path, mtime, size, &path_str, known_id.as_deref()).await {
                 Some(item) => {
                     let _ = tx.send(ScanMsg::Parsed(item)).await;
                 }
