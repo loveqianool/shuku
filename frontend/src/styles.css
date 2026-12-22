@@ -171,7 +171,7 @@ em { font-style: normal; background: #b58900; color: #fff; border-radius: 2px; p
 .reader-bottombar .bar-actions button { flex: 1; }
 /* 全书竖向进度滑杆：固定在右侧，上下避开顶栏/底栏浮层（以前 88vh 居中，
    上下两端都压在两栏底下，点不到也拖不动）；28px 宽，触屏好抓。 */
-.book-progress { position: fixed; right: 2px; top: 116px; bottom: 136px; height: auto; width: 28px; z-index: 15; opacity: 0.65; writing-mode: vertical-lr; direction: rtl; }
+.book-progress { position: fixed; right: 2px; top: 116px; height: calc(100vh - 252px); height: calc(100dvh - 252px); width: 28px; margin: 0; z-index: 15; opacity: 0.65; writing-mode: vertical-lr; direction: rtl; }
 /* 拖动竖向滑杆时的提示：目标章节 + 全书百分比，停 1.2 秒后淡出。 */
 .book-tip { position: fixed; right: 32px; top: 50%; transform: translateY(-50%); background: rgba(0,0,0,0.85); color: #fff; padding: 10px 14px; border-radius: 8px; z-index: 25; font-size: 14px; white-space: nowrap; opacity: 1; transition: opacity 0.3s; pointer-events: none; }
 .book-tip.fading { opacity: 0; }
