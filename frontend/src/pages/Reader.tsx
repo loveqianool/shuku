@@ -708,7 +708,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     const hashParts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
     const explicitIdx = hashParts[0] === "read" && hashParts.length >= 3;
     if (explicitIdx) {
-      void resetToChapter(initIdx);
+      untrack(() => void resetToChapter(initIdx));
     } else {
       // 恢复进度：跳到上次章节，并按章内像素偏移滚回去。
       api.getProgress(bid)
