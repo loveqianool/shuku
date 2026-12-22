@@ -6,6 +6,14 @@ import { errMsg } from "../lib/common";
 
 const PAGE_SIZE = 50;
 
+// 书库状态跨路由保留：搜了关键词点进阅读，返回时筛选、已加载列表和
+// 滚动位置都还在，不用重搜重滚。存模块级变量（页面卸载不丢），
+// 每次变化同步写入，挂载时恢复。
+let savedShelf: {
+  q: string; author: string; tag: string; sort: string;
+  books: Book[]; total: number; page: number; scrollTop: number;
+} | null = null;
+
 // 书库一行：左滑露出「重命名 / 删除」两个按钮（删除 = 从磁盘删文件）。
 // 滑过一半松手停在展开位，点行收起；没滑够回弹。
 function BookRow(props: {
@@ -89,10 +97,10 @@ function BookRow(props: {
 }
 
 const Bookshelf: Component = () => {
-  const [q, setQ] = createSignal("");
-  const [author, setAuthor] = createSignal("");
-  const [tag, setTag] = createSignal("");
-  const [sort, setSort] = createSignal("updated");
+  const [q, setQ] = createSignal(savedShelf?.q ?? "");
+  const [author, setAuthor] = createSignal(savedShelf?.author ?? "");
+  const [tag, setTag] = createSignal(savedShelf?.tag ?? "");
+  const [sort, setSort] = createSignal(savedShelf?.sort ?? "updated");
   // 书名搜索历史：最近 10 个关键词（localStorage，key: shuku.searchHistory）。
   // 输入框聚焦时下拉显示，点一项直接搜；回车 / 失焦 / 点开搜索结果时记一次。
   const HISTORY_KEY = "shuku.searchHistory";
@@ -139,17 +147,17 @@ const Bookshelf: Component = () => {
   };
   // 防抖后的筛选值（250ms）：每敲一字就发请求太浪费，输入框即时回显，
   // 真正拉列表只跟防抖后的值。
-  const [dq, setDq] = createSignal("");
-  const [dauthor, setDauthor] = createSignal("");
-  const [dtag, setDtag] = createSignal("");
+  const [dq, setDq] = createSignal(savedShelf?.q ?? "");
+  const [dauthor, setDauthor] = createSignal(savedShelf?.author ?? "");
+  const [dtag, setDtag] = createSignal(savedShelf?.tag ?? "");
   createEffect(() => {
     const qq = q(); const aa = author(); const tt = tag();
     const t = setTimeout(() => { setDq(qq); setDauthor(aa); setDtag(tt); }, 250);
     onCleanup(() => clearTimeout(t));
   });
-  const [books, setBooks] = createSignal<Book[]>([]);
-  const [total, setTotal] = createSignal(0);
-  const [page, setPage] = createSignal(1);
+  const [books, setBooks] = createSignal<Book[]>(savedShelf?.books ?? []);
+  const [total, setTotal] = createSignal(savedShelf?.total ?? 0);
+  const [page, setPage] = createSignal(savedShelf?.page ?? 1);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
   let parentRef: HTMLDivElement | undefined;
@@ -221,11 +229,36 @@ const Bookshelf: Component = () => {
 
   // 筛选变化时回到第 1 页并滚回顶部（否则虚拟列表还停在旧的滚动位置，
   // 配合同步滞后的测量缓存会渲染到越界的旧索引）。
+  let firstFilterRun = true;
   createEffect(() => {
     void dq(); void dauthor(); void dtag(); void sort();
+    if (firstFilterRun) {
+      firstFilterRun = false;
+      // 有保存状态时列表已恢复，不重拉；没有才首拉。
+      if (savedShelf) return;
+    }
     parentRef?.scrollTo({ top: 0 });
     load(1, false);
   });
+
+  // 状态同步到模块级保存 + 卸载时记滚动位置；挂载后恢复滚动位置
+  // （虚拟列表量完高度再设，rAF 两帧后）。
+  createEffect(() => {
+    savedShelf = {
+      q: q(), author: author(), tag: tag(), sort: sort(),
+      books: books(), total: total(), page: page(),
+      scrollTop: savedShelf?.scrollTop ?? 0,
+    };
+  });
+  onCleanup(() => {
+    if (savedShelf && parentRef) savedShelf.scrollTop = parentRef.scrollTop;
+  });
+  if (savedShelf && savedShelf.scrollTop > 0) {
+    const top = savedShelf.scrollTop;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (parentRef) parentRef.scrollTop = top;
+    }));
+  }
 
   const virtualizer = createVirtualizer({
     get count() {
@@ -294,7 +327,9 @@ const Bookshelf: Component = () => {
 
   const onScroll = () => {
     const el = parentRef;
-    if (!el || loading()) return;
+    if (!el) return;
+    if (savedShelf) savedShelf.scrollTop = el.scrollTop;
+    if (loading()) return;
     if (books().length >= total()) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) load(page() + 1, true);
   };
