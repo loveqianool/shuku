@@ -1,5 +1,6 @@
 import { createSignal, onMount, For, Show } from "solid-js";
 import { api, type ReadingStats } from "../lib/api";
+import { errMsg } from "../lib/common";
 
 const fmtDuration = (seconds: number) => {
   const h = Math.floor(seconds / 3600);
@@ -14,14 +15,20 @@ const fmtDate = (ts: number) => new Date(ts * 1000).toLocaleDateString();
 const Stats = () => {
   const [stats, setStats] = createSignal<ReadingStats | null>(null);
   const [error, setError] = createSignal("");
+  const [loaded, setLoaded] = createSignal(false);
   onMount(() => {
-    api.readingStats().then(setStats).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    api
+      .readingStats()
+      .then(setStats)
+      .catch((e) => setError(errMsg(e)))
+      .finally(() => setLoaded(true));
   });
 
   return (
     <div>
       <h2>阅读统计</h2>
-      <Show when={error()}><p class="error">{error()}</p></Show>
+      <Show when={error()}><p class="error">统计加载失败：{error()}</p></Show>
+      <Show when={!loaded()}><p class="muted">加载中…</p></Show>
       <Show when={stats()}>
         {(s) => (
           <>

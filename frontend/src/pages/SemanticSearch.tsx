@@ -1,5 +1,6 @@
 import { createSignal, For, Show, onMount, type Component } from "solid-js";
 import { api, type SemanticHit } from "../lib/api";
+import { errMsg } from "../lib/common";
 
 // 语义搜索：按情节描述找段落。查询向量在浏览器内嵌
 // （transformers.js，bge-small-zh-v1.5 q8，与预计算的段落向量
@@ -16,6 +17,9 @@ type TransformersModule = {
   env: { allowLocalModels: boolean };
 };
 
+// 失败不缓存：CDN 导入/模型初始化失败时清掉缓存的 promise，下次
+// 点搜索重新尝试，不用刷新页面。extractor 也放模块级，切页回来
+// 不重新初始化模型。
 let transformersPromise: Promise<TransformersModule> | null = null;
 function loadTransformers(): Promise<TransformersModule> {
   if (!transformersPromise) {
@@ -26,9 +30,29 @@ function loadTransformers(): Promise<TransformersModule> {
       const mod = (await import(/* @vite-ignore */ TRANSFORMERS_CDN)) as unknown as TransformersModule;
       mod.env.allowLocalModels = false;
       return mod;
-    })();
+    })().catch((e) => {
+      transformersPromise = null;
+      throw e;
+    });
   }
   return transformersPromise;
+}
+
+let extractorPromise: Promise<Extractor> | null = null;
+let extractorReady = false;
+function loadExtractor(): Promise<Extractor> {
+  if (!extractorPromise) {
+    extractorPromise = (async () => {
+      const mod = await loadTransformers();
+      const extractor = await mod.pipeline("feature-extraction", MODEL, { dtype: "q8" });
+      extractorReady = true;
+      return extractor;
+    })().catch((e) => {
+      extractorPromise = null;
+      throw e;
+    });
+  }
+  return extractorPromise;
 }
 
 const SemanticSearch: Component = () => {
@@ -41,7 +65,7 @@ const SemanticSearch: Component = () => {
   const [available, setAvailable] = createSignal<boolean | null>(null);
   const [chunkCount, setChunkCount] = createSignal(0);
   const [bookCount, setBookCount] = createSignal(0);
-  let extractor: Extractor | null = null;
+  const [statusError, setStatusError] = createSignal("");
 
   onMount(() => {
     api.semanticStatus()
@@ -52,7 +76,8 @@ const SemanticSearch: Component = () => {
           setBookCount(s.book_count ?? 0);
         }
       })
-      .catch(() => setAvailable(false));
+      // 状态接口失败 ≠ 未启用：分开报，搜索仍可尝试。
+      .catch((e) => setStatusError(errMsg(e)));
   });
 
   const run = async () => {
@@ -63,11 +88,8 @@ const SemanticSearch: Component = () => {
     setSearched(true);
     setHits([]);
     try {
-      if (!extractor) {
-        setStatus("正在加载模型（首次约 25MB）…");
-        const mod = await loadTransformers();
-        extractor = await mod.pipeline("feature-extraction", MODEL, { dtype: "q8" });
-      }
+      if (!extractorReady) setStatus("正在加载模型（首次约 25MB）…");
+      const extractor = await loadExtractor();
       setStatus("正在理解描述并比对…");
       const res = await extractor([QUERY_INSTRUCTION + query], { pooling: "mean", normalize: true });
       const vector = res.tolist()[0];
@@ -75,7 +97,7 @@ const SemanticSearch: Component = () => {
       setHits(r.items);
       setStatus(`找到 ${r.items.length} 条最相关的段落（共比对 ${chunkCount()} 段）。`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
       setStatus("");
     } finally {
       setLoading(false);
@@ -88,6 +110,9 @@ const SemanticSearch: Component = () => {
       <p class="muted">按情节描述找段落：记得发生了什么、但不记得原词时用。模型在浏览器内运行，首次加载约 25MB。</p>
       <Show when={available() === false}>
         <p class="error">语义搜索未启用：服务端没有 semantic.json（预计算的段落向量）。</p>
+      </Show>
+      <Show when={statusError()}>
+        <p class="error">语义搜索状态加载失败：{statusError()}</p>
       </Show>
       <Show when={available()}>
         <p class="muted">已覆盖 {bookCount()} 本书、{chunkCount()} 个段落。</p>

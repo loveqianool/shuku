@@ -77,6 +77,15 @@ impl RateLimiter {
 
     pub fn bucket_for(&self, domain: &str) -> Arc<TokenBucket> {
         let mut map = crate::lock_or_poisoned(&self.buckets);
+        if !map.contains_key(domain) && map.len() >= 1024 {
+            // Bound long-run growth: full buckets carry no state worth
+            // keeping; if all are in use, drop an arbitrary entry.
+            let full: Vec<String> = map.iter().filter(|(_, b)| b.available() >= self.capacity).map(|(d, _)| d.clone()).collect();
+            for d in full { map.remove(&d); }
+            if map.len() >= 1024 {
+                if let Some(d) = map.keys().next().cloned() { map.remove(&d); }
+            }
+        }
         map.entry(domain.to_string())
             .or_insert_with(|| Arc::new(TokenBucket::new(self.rate, self.capacity)))
             .clone()
@@ -137,6 +146,12 @@ impl CircuitBreaker {
 
     pub fn record_failure(&self, domain: &str) {
         let mut map = crate::lock_or_poisoned(&self.failures);
+        if !map.contains_key(domain) && map.len() >= 1024 {
+            map.retain(|_, (n, since)| breaker_open(*n, *since, self.threshold, self.cooldown));
+            if map.len() >= 1024 {
+                if let Some(d) = map.keys().next().cloned() { map.remove(&d); }
+            }
+        }
         let e = map.entry(domain.to_string()).or_insert((0, Instant::now()));
         e.0 += 1;
         if e.0 >= self.threshold {
@@ -193,13 +208,49 @@ impl Scheduler {
 /// `crawl_paused` is set; the scan worker never pauses. `label` is
 /// "scan" / "crawl" (in the messages: tracing targets must be literals,
 /// so the label cannot be the target).
+/// Reset tasks left `running` by a previous process (or a dead worker)
+/// back to pending. Only the owning worker calls this, before its loop.
+pub async fn recover_running_tasks(db: &Database, table: &'static str) -> Result<u64> {
+    let now = chrono::Utc::now().timestamp();
+    db.call_db(move |c| {
+        let n = c.execute(
+            &format!("UPDATE {table} SET status='pending', next_retry_at=0, updated_at=?1 WHERE status='running'"),
+            rusqlite::params![now],
+        )?;
+        Ok(n as u64)
+    }).await
+}
+
+/// Supervise a background worker: if it panics or returns, log and
+/// respawn it instead of silently losing that queue for the process life.
+pub async fn supervise<F, Fut>(name: &'static str, mut make: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        match tokio::spawn(make()).await {
+            Ok(()) => error!(worker = name, "worker returned unexpectedly, respawning"),
+            Err(e) => error!(worker = name, "worker panicked ({e}), respawning"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+const MAX_TASK_ATTEMPTS: i64 = 10;
+
 async fn run_task_worker(
     sched: Arc<Scheduler>,
     table: &'static str,
     label: &'static str,
     check_paused: bool,
-    process: impl for<'a> Fn(&'a Arc<Scheduler>, &'a crate::db::TaskRow) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>>,
+    process: fn(Arc<Scheduler>, crate::db::TaskRow) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>,
 ) {
+    match recover_running_tasks(&sched.db, table).await {
+        Ok(n) if n > 0 => info!(recovered = n, "{label} tasks recovered from running"),
+        Ok(_) => {}
+        Err(e) => error!("recover {label} tasks: {e}"),
+    }
     loop {
         tokio::time::sleep(Duration::from_secs(3)).await;
         if check_paused && sched.crawl_paused() {
@@ -213,8 +264,19 @@ async fn run_task_worker(
             }
         };
         let Some(task) = task else { continue };
+        if task.attempts >= MAX_TASK_ATTEMPTS {
+            // Poison task: park it (manual retry resets attempts)
+            // instead of retrying forever and starving the queue.
+            error!(task_id = %task.id, attempts = task.attempts, "{label} task parked after too many failures");
+            let _ = sched.db.set_task_status(table, &task.id, "paused").await;
+            continue;
+        }
         info!(task_id = %task.id, r#type = %task.r#type, "processing {label} task");
-        let res = process(&sched, &task).await;
+        // Spawned so a panic in process_* fails this task, not the worker.
+        let res = match tokio::spawn(process(sched.clone(), task.clone())).await {
+            Ok(r) => r,
+            Err(e) => Err(anyhow!("{label} task panicked: {e}")),
+        };
         match res {
             Ok(msg) => {
                 info!(task_id = %task.id, "{msg}");
@@ -229,7 +291,7 @@ async fn run_task_worker(
 }
 
 pub async fn run_scan_worker(sched: Arc<Scheduler>) {
-    run_task_worker(sched, "scan_tasks", "scan", false, |s, t| Box::pin(process_scan_task(s, t))).await
+    run_task_worker(sched, "scan_tasks", "scan", false, |s, t| Box::pin(async move { process_scan_task(&s, &t).await })).await
 }
 
 /// Full-library chapter check (scan task `chapter_check`): title-number
@@ -237,31 +299,63 @@ pub async fn run_scan_worker(sched: Arc<Scheduler>) {
 /// Local books' content is NOT parsed here (too slow for a sweep);
 /// empty local chapters are only caught by the per-book live check.
 async fn check_all_chapters(sched: &Arc<Scheduler>) -> Result<String> {
-    let books = sched.db.list_all_book_ids().await?;
-    let mut checked = 0i64;
-    let mut with_issues = 0i64;
-    let mut total_issues = 0i64;
-    for (id, source, _) in books {
-        let titles = sched.db.list_chapter_titles(&id).await?;
-        let mut issues = crate::chapter_check::detect_gaps(&titles);
-        if source == "cached" {
-            let data_dir = sched.data_dir.clone();
-            let book_id = id.clone();
-            issues.extend(crate::chapter_check::empty_file_issues(&titles, |idx| {
-                let f = data_dir.join("chapters").join(&book_id).join(format!("{idx}.txt"));
-                match std::fs::metadata(&f) {
-                    Ok(m) => m.len() == 0,
-                    Err(_) => true, // missing file = missing chapter
+    // One query for every book + all chapter titles (was 2 queries per
+    // book), stats + gap detection in spawn_blocking, one transaction
+    // to write all issues back.
+    let rows: Vec<(String, String, i64, String)> = sched.db.call_db(|c| {
+        let mut stmt = c.prepare(
+            "SELECT b.id, b.source, ch.idx, ch.title FROM books b LEFT JOIN chapters ch ON ch.book_id=b.id ORDER BY b.id, ch.idx",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?.unwrap_or(-1), r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }).await?;
+    let data_dir = sched.data_dir.clone();
+    let results: Vec<(String, Vec<crate::chapter_check::ChapterIssue>)> =
+        tokio::task::spawn_blocking(move || {
+            let mut books: Vec<(String, String, Vec<(i64, String)>)> = Vec::new();
+            for (id, source, idx, title) in rows {
+                match books.last_mut() {
+                    Some((bid, _, titles)) if *bid == id => {
+                        if idx >= 0 { titles.push((idx, title)); }
+                    }
+                    _ => books.push((id, source, if idx >= 0 { vec![(idx, title)] } else { Vec::new() })),
                 }
-            }));
+            }
+            books.into_iter().map(|(id, source, titles)| {
+                let mut issues = crate::chapter_check::detect_gaps(&titles);
+                if source == "cached" {
+                    issues.extend(crate::chapter_check::empty_file_issues(&titles, |idx| {
+                        let f = data_dir.join("chapters").join(&id).join(format!("{idx}.txt"));
+                        match std::fs::metadata(&f) {
+                            Ok(m) => m.len() == 0,
+                            Err(_) => true,
+                        }
+                    }));
+                }
+                (id, issues)
+            }).collect()
+        }).await.map_err(|e| anyhow!("chapter check task: {e}"))?;
+    let checked = results.len() as i64;
+    let with_issues = results.iter().filter(|(_, i)| !i.is_empty()).count() as i64;
+    let total_issues: i64 = results.iter().map(|(_, i)| i.len() as i64).sum();
+    sched.db.call_db(move |c| {
+        let tx = c.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        for (id, issues) in &results {
+            tx.execute("DELETE FROM chapter_issues WHERE book_id=?1", rusqlite::params![id])?;
+            for iss in issues {
+                tx.execute(
+                    "INSERT INTO chapter_issues(book_id,idx,kind,detail,checked_at) VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![id, iss.idx, iss.kind, iss.detail, now],
+                )?;
+            }
         }
-        sched.db.replace_chapter_issues(&id, &issues).await?;
-        checked += 1;
-        if !issues.is_empty() {
-            with_issues += 1;
-            total_issues += issues.len() as i64;
-        }
-    }
+        tx.commit()?;
+        Ok(())
+    }).await?;
     Ok(format!(
         "chapter check done: {checked} books, {with_issues} with issues, {total_issues} issues"
     ))
@@ -294,7 +388,7 @@ async fn process_scan_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) ->
 }
 
 pub async fn run_crawl_worker(sched: Arc<Scheduler>) {
-    run_task_worker(sched, "crawl_tasks", "crawl", true, |s, t| Box::pin(process_crawl_task(s, t))).await
+    run_task_worker(sched, "crawl_tasks", "crawl", true, |s, t| Box::pin(async move { process_crawl_task(&s, &t).await })).await
 }
 
 /// Fetch + parse one TOC: run_toc, fail loudly on fetch failure, parse
@@ -310,6 +404,17 @@ async fn fetch_toc_chapters(engine: &Engine, source: &SourceDef, url: &str) -> R
     }
     let chapters: Vec<crate::source::ChapterHit> = serde_json::from_value(toc.extracted)?;
     Ok(chapters)
+}
+
+/// Load the configured Pixiv request interval into the plugin
+/// (shared by the API handlers and the download worker).
+pub async fn load_pixiv_interval(db: &Database) {
+    let get = |key: &'static str| async move {
+        db.get_setting(key).await.ok().flatten().and_then(|v| v.parse::<u64>().ok())
+    };
+    if let (Some(min), Some(max)) = (get("pixiv_interval_min_ms").await, get("pixiv_interval_max_ms").await) {
+        crate::pixiv::set_interval(min, max);
+    }
 }
 
 /// Link download job: fetch+extract every chapter, write one txt per
@@ -329,10 +434,13 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
     let spec = ExtractSpec { selector: job.selector.clone(), regex: job.regex.clone() }.normalized();
     // Fetch flat across all files (cache + rate limit shared), then
     // regroup in order.
-    let items: Vec<crate::download::DownloadItem> = files
+    // Normalize each file's sections once; fetch flat, regroup from
+    // the same sections (normalized_sections clones every item).
+    let file_sections: Vec<Vec<crate::download::DownloadSection>> =
+        files.iter().map(|f| f.normalized_sections()).collect();
+    let items: Vec<crate::download::DownloadItem> = file_sections
         .iter()
-        .flat_map(|f| f.normalized_sections())
-        .flat_map(|sec| sec.items)
+        .flat_map(|secs| secs.iter().flat_map(|sec| sec.items.iter().cloned()))
         .collect();
     let pixiv_cookie = sched
         .db
@@ -341,45 +449,48 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
         .ok()
         .flatten()
         .unwrap_or_default();
-    if let (Ok(Some(min)), Ok(Some(max))) = (
-        sched.db.get_setting("pixiv_interval_min_ms").await,
-        sched.db.get_setting("pixiv_interval_max_ms").await,
-    ) {
-        if let (Ok(min), Ok(max)) = (min.parse::<u64>(), max.parse::<u64>()) {
-            crate::pixiv::set_interval(min, max);
-        }
-    }
-    // Fetch one by one so progress (done/total) can be reported live;
-    // site plugins throttle serially anyway.
+    load_pixiv_interval(&sched.db).await;
+    // Plain web chapters fetch 4-way concurrent (the per-domain token
+    // bucket still caps rate); plugin chapters stay serial behind
+    // their own throttle. Progress is reported as each finishes.
     let total_items = items.len();
-    let _ = sched
-        .db
-        .set_task_progress("crawl_tasks", task_id, &format!("下载中 0/{total_items}"))
-        .await;
-    let mut fetched = Vec::with_capacity(total_items);
-    for (i, item) in items.iter().enumerate() {
-        fetched.push(
-            crate::download::fetch_and_extract(&sched.engine, item, &spec, &pixiv_cookie).await,
-        );
-        let _ = sched
-            .db
-            .set_task_progress(
-                "crawl_tasks",
-                task_id,
-                &format!("下载中 {}/{total_items}", i + 1),
-            )
-            .await;
+    let _ = sched.db.set_task_progress("crawl_tasks", task_id, &format!("下载中 0/{total_items}")).await;
+    let web_sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let plugin_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut set: tokio::task::JoinSet<(usize, Result<crate::download::FetchedPage>)> = tokio::task::JoinSet::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let sem = if item.pixiv.is_some() || item.cool18.is_some() { plugin_sem.clone() } else { web_sem.clone() };
+        let engine = sched.engine.clone();
+        let spec = spec.clone();
+        let cookie = pixiv_cookie.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let res = match _permit {
+                Some(_p) => crate::download::fetch_and_extract(&engine, &item, &spec, &cookie).await,
+                None => Err(anyhow!("download semaphore closed")),
+            };
+            (i, res)
+        });
     }
-    let mut results = fetched.into_iter();
+    let mut fetched: Vec<Option<Result<crate::download::FetchedPage>>> =
+        (0..total_items).map(|_| None).collect();
+    let mut done = 0usize;
+    while let Some(joined) = set.join_next().await {
+        let (i, res) = joined.map_err(|e| anyhow!("download fetch task failed: {e}"))?;
+        fetched[i] = Some(res);
+        done += 1;
+        let _ = sched.db.set_task_progress("crawl_tasks", task_id, &format!("下载中 {done}/{total_items}")).await;
+    }
+    let mut results = fetched.into_iter().map(|r| r.expect("all download results collected"));
 
     let mut failures: Vec<String> = Vec::new();
     let mut ok_chars = 0usize;
     // (filename, [(subtitle, [(heading, paragraphs)])]) per file group.
     let mut groups: Vec<(String, Vec<(String, Vec<(String, Vec<String>)>)>)> =
         Vec::with_capacity(files.len());
-    for file in &files {
+    for (file, file_secs) in files.iter().zip(&file_sections) {
         let mut sections: Vec<(String, Vec<(String, Vec<String>)>)> = Vec::new();
-        for section in file.normalized_sections() {
+        for section in file_secs {
             let mut parts: Vec<(String, Vec<String>)> = Vec::with_capacity(section.items.len());
             for item in &section.items {
                 match results.next().unwrap() {
@@ -404,13 +515,37 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
         return Err(anyhow!("全部下载失败：{}", failures.join("；")));
     }
 
+    // Write phase is retry-idempotent: a per-task manifest in the
+    // data dir records each finished file; a retry (e.g. after a
+    // disk-full failure on file 2) reuses file 1 instead of writing
+    // a " (2)" duplicate. Each file is staged to a temp name and
+    // renamed into place, so a crash never leaves a partial book.
     let books_dir = sched.books_dir.clone();
+    let manifest_path = sched.data_dir.join("download-jobs").join(format!("{task_id}.json"));
     let written: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
         std::fs::create_dir_all(&books_dir)
             .with_context(|| format!("create books dir {}", books_dir.display()))?;
+        if let Some(parent) = manifest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut manifest: Vec<String> = std::fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        manifest.resize(groups.len(), String::new());
+        let save_manifest = |manifest: &Vec<String>| -> Result<()> {
+            let tmp = manifest_path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_string(manifest)?)?;
+            std::fs::rename(&tmp, &manifest_path)?;
+            Ok(())
+        };
         let mut names = Vec::new();
-        for (filename, sections) in &groups {
+        for (gi, (filename, sections)) in groups.iter().enumerate() {
             if sections.iter().all(|(_, parts)| parts.is_empty()) {
+                continue;
+            }
+            if !manifest[gi].is_empty() && books_dir.join(&manifest[gi]).exists() {
+                names.push(manifest[gi].clone());
                 continue;
             }
             let fallback = sections
@@ -425,10 +560,18 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
                 .unwrap_or_default();
             let name = sanitize_filename(if filename.trim().is_empty() { &fallback } else { filename });
             let path = unique_path(&books_dir, &name);
-            std::fs::write(&path, assemble_txt(sections))
-                .with_context(|| format!("write {}", path.display()))?;
-            names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            let tmp = books_dir.join(format!(".shuku-dl-{}-{gi}.tmp", uuid::Uuid::new_v4()));
+            let write_res = std::fs::write(&tmp, assemble_txt(sections))
+                .and_then(|_| std::fs::rename(&tmp, &path));
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("write {}", path.display()));
+            }
+            manifest[gi] = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            save_manifest(&manifest)?;
+            names.push(manifest[gi].clone());
         }
+        let _ = std::fs::remove_file(&manifest_path);
         Ok(names)
     })
     .await
@@ -452,21 +595,25 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
     Ok(summary)
 }
 
+fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
+    payload.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
 async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -> Result<String> {
     let payload: serde_json::Value = serde_json::from_str(&task.payload)?;
     if task.r#type == "download" {
         return process_download(sched, &task.id, &payload).await;
     }
     if task.r#type == "check_update" {
-        let book_id = payload.get("book_id").and_then(|v| v.as_str()).unwrap_or("");
+        let book_id = payload_str(&payload, "book_id");
         if book_id.is_empty() {
             return Err(anyhow!("check_update task needs book_id"));
         }
         return process_check_update(sched, book_id).await;
     }
     if task.r#type == "change_source" {
-        let book_id = payload.get("book_id").and_then(|v| v.as_str()).unwrap_or("");
-        let source_id = payload.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+        let book_id = payload_str(&payload, "book_id");
+        let source_id = payload_str(&payload, "source_id");
         let book_url = payload.get("book_url").and_then(|v| v.as_str()).map(|s| s.to_string());
         if book_id.is_empty() || source_id.is_empty() {
             return Err(anyhow!("change_source task needs book_id + source_id"));
@@ -474,21 +621,21 @@ async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -
         return process_change_source(sched, book_id, source_id, book_url).await;
     }
     if task.r#type == "health_check" {
-        let source_id = payload.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
+        let source_id = payload_str(&payload, "source_id");
         if source_id.is_empty() {
             return Err(anyhow!("health_check task needs source_id"));
         }
         return process_health_check(sched, source_id).await;
     }
     if task.r#type == "refresh_subscription" {
-        let url = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let url = payload_str(&payload, "url");
         if url.is_empty() {
             return Err(anyhow!("refresh_subscription task needs url"));
         }
         return process_refresh_subscription(sched, url).await;
     }
-    let source_id = payload.get("source_id").and_then(|v| v.as_str()).unwrap_or("");
-    let book_url = payload.get("book_url").and_then(|v| v.as_str()).unwrap_or("");
+    let source_id = payload_str(&payload, "source_id");
+    let book_url = payload_str(&payload, "book_url");
     if source_id.is_empty() || book_url.is_empty() {
         return Err(anyhow!("crawl task needs source_id + book_url"));
     }
@@ -508,7 +655,7 @@ async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -
     let book_id = crate::scanner::book_id_for_url(book_url);
     let book_title = payload.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let author = payload.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let indexed = fetch_chapter_texts(sched, &source, &book_id, &chapters).await?;
+    let (indexed, fetched_ok) = fetch_chapter_texts(sched, &source, &book_id, &chapters).await?;
     let titles: Vec<(String, i64)> = chapters.iter().map(|c| (c.name.clone(), 0)).collect();
     let now = chrono::Utc::now().timestamp();
     // Index first, then publish the DB row (same reason as the scanner).
@@ -542,7 +689,7 @@ async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -
         })
         .await?;
     sched.db.replace_chapters(&book_id, &titles).await?;
-    Ok(format!("crawled {} chapters ({} indexed)", chapters.len(), n))
+    Ok(format!("crawled {fetched_ok}/{} chapters ({} indexed)", chapters.len(), n))
 }
 
 /// Shared "list → one task per item → count + log" shape of the three
@@ -564,9 +711,24 @@ where
 {
     let mut n = 0;
     for item in &items {
-        db.enqueue_task(table, task_type, &payload(item)).await?;
+        let payload = payload(item);
+        // Dedupe: an identical task already pending/running/failed
+        // (backoff) is enough — periodic rounds must not pile up
+        // copies while the queue is backed up.
+        let (table_owned, type_owned, payload_owned) = (table.to_string(), task_type.to_string(), payload.clone());
+        let exists: bool = db.call_db(move |c| {
+            let n: i64 = c.query_row(
+                &format!("SELECT COUNT(*) FROM {table_owned} WHERE type=?1 AND payload=?2 AND status IN ('pending','running','failed')"),
+                rusqlite::params![type_owned, payload_owned],
+                |r| r.get(0),
+            )?;
+            Ok(n > 0)
+        }).await?;
+        if !exists {
+            db.enqueue_task(table, task_type, &payload).await?;
+            n += 1;
+        }
         after(item).await?;
-        n += 1;
     }
     if n > 0 {
         info!(target: "crawl", enqueued = n, "{log_msg}");
@@ -649,7 +811,7 @@ async fn fetch_chapter_texts(
     source: &SourceDef,
     book_id: &str,
     chapters: &[crate::source::ChapterHit],
-) -> Result<Vec<(String, String)>> {
+) -> Result<(Vec<(String, String)>, usize)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(chapters.len());
     let chapters_dir = sched.data_dir.join("chapters");
     let dir = chapters_dir.join(book_id);
@@ -690,18 +852,29 @@ async fn fetch_chapter_texts(
         let engine = sched.engine.clone();
         let source = source.clone();
         let url = ch.url.clone();
+        let sched2 = sched.clone();
         set.spawn(async move {
-            let _permit = sem.acquire_owned().await.ok();
-            let res = match _permit {
-                Some(_p) => engine.run_content(&source, &url, false).await,
-                None => crate::source::TestResult {
+            // Pause must bite during the fetch, not only in the spawn
+            // loop (which finishes instantly): wait for a permit in
+            // slices, checking the flag, and re-check after acquiring.
+            let permit = loop {
+                if sched2.crawl_paused() { break None; }
+                match tokio::time::timeout(Duration::from_millis(200), sem.clone().acquire_owned()).await {
+                    Ok(Ok(p)) => break Some(p),
+                    Ok(Err(_)) => break None,
+                    Err(_) => continue,
+                }
+            };
+            let res = match permit {
+                Some(_p) if !sched2.crawl_paused() => engine.run_content(&source, &url, false).await,
+                _ => crate::source::TestResult {
                     ok: false,
                     elapsed_ms: 0,
                     raw_status: None,
                     raw_body_truncated: None,
                     extracted: serde_json::Value::Null,
                     js_output: vec![],
-                    error: Some("crawl semaphore closed".to_string()),
+                    error: Some(if sched2.crawl_paused() { "crawl paused".to_string() } else { "crawl semaphore closed".to_string() }),
                     logs: vec![],
                 },
             };
@@ -710,11 +883,26 @@ async fn fetch_chapter_texts(
     }
     let mut results: Vec<Option<crate::source::TestResult>> = (0..chapters.len()).map(|_| None).collect();
     while let Some(joined) = set.join_next().await {
-        let (i, res) = joined.map_err(|e| anyhow!("chapter fetch task failed: {e}"))?;
+        let (i, res) = match joined {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(anyhow!("chapter fetch task failed: {e}"));
+            }
+        };
         results[i] = Some(res);
     }
+    if sched.crawl_paused() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(anyhow!("crawl paused mid-task"));
+    }
+    let mut ok_count = 0usize;
+    let mut first_error = String::new();
     for (i, ch) in chapters.iter().enumerate() {
         let res = results[i].take().expect("all chapter results collected");
+        if !res.ok && first_error.is_empty() {
+            first_error = res.error.clone().unwrap_or_default();
+        }
         let text = match res.ok {
             true => {
                 // Extraction succeeded but the shape is wrong: warn and
@@ -733,11 +921,21 @@ async fn fetch_chapter_texts(
                 String::new()
             }
         };
+        if !text.trim().is_empty() {
+            ok_count += 1;
+        }
         if let Err(e) = std::fs::write(tmp.join(format!("{i}.txt")), &text) {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(anyhow!("write staged chapter {i}: {e}"));
         }
         out.push((ch.name.clone(), text));
+    }
+    if !chapters.is_empty() && ok_count == 0 {
+        // Every chapter failed/empty: publishing would replace a good
+        // book with an all-empty one and report success. Keep the old
+        // directory and fail the task so it retries.
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(anyhow!("all {} chapters failed to fetch (first error: {first_error})", chapters.len()));
     }
     // All chapters staged: atomically swap the temp dir into place.
     let backup = chapters_dir.join(format!("{book_id}.old-{}", uuid::Uuid::new_v4()));
@@ -754,7 +952,7 @@ async fn fetch_chapter_texts(
         return Err(anyhow!("swap staged chapters into place: {e}"));
     }
     let _ = std::fs::remove_dir_all(&backup);
-    Ok(out)
+    Ok((out, ok_count))
 }
 
 /// Switch a cached book to another source: find the same book there (by
@@ -794,7 +992,7 @@ pub(crate) async fn process_change_source(
     if chapters.is_empty() {
         return Err(anyhow!("toc extracted 0 chapters"));
     }
-    let indexed = fetch_chapter_texts(sched, &source, book_id, &chapters).await?;
+    let (indexed, fetched_ok) = fetch_chapter_texts(sched, &source, book_id, &chapters).await?;
     // fetch_chapter_texts swapped the temp dir into place atomically, so
     // the live directory already holds exactly the new chapters (no stale
     // files from a longer old TOC to clean up).
@@ -814,7 +1012,7 @@ pub(crate) async fn process_change_source(
     row.last_update_check = chrono::Utc::now().timestamp();
     row.updated_at = row.last_update_check;
     sched.db.upsert_book(&row).await?;
-    Ok(format!("source changed: {} chapters from {source_id}", titles.len()))
+    Ok(format!("source changed: {fetched_ok}/{} chapters fetched from {source_id}", titles.len()))
 }
 
 /// Enqueue one `health_check` task per enabled source. The crawl worker
@@ -926,16 +1124,22 @@ pub(crate) async fn process_refresh_subscription(sched: &Arc<Scheduler>, url: &s
         v if v.is_object() => vec![v],
         _ => return Err(anyhow!("subscription JSON must be an object or an array of sources")),
     };
+    // Validate all entries in one blocking task (JS syntax checks
+    // must not run on the async runtime), then upsert in order.
+    let entries2 = entries.clone();
+    let verdicts: Vec<Option<String>> = tokio::task::spawn_blocking(move || {
+        entries2.iter().map(|raw| crate::source::validate_source(raw).err().map(|e| e.to_string())).collect()
+    }).await.map_err(|e| anyhow!("subscription validate task: {e}"))?;
     let mut imported = 0usize;
     let mut skipped = 0usize;
-    for raw in entries {
-        match crate::source::validate_source(&raw) {
-            Ok(()) => {
-                let id = sched.db.upsert_source(&raw).await?;
+    for (raw, verdict) in entries.iter().zip(verdicts) {
+        match verdict {
+            None => {
+                let id = sched.db.upsert_source(raw).await?;
                 sched.db.set_source_subscription(&id, url).await?;
                 imported += 1;
             }
-            Err(e) => {
+            Some(e) => {
                 skipped += 1;
                 warn!(target: "crawl", url, "skipping invalid subscription entry: {e}");
             }
@@ -1115,10 +1319,13 @@ async fn rebuild_index_inner(sched: &Arc<Scheduler>, full: bool) -> Result<(crat
     // (full=true) wipes the index and forces every book through again —
     // only needed after index corruption.
     if full {
+        // Reset versions FIRST: a crash after delete_all but before
+        // the reset would leave an empty index the boot scan thinks
+        // is current. This order only ever re-indexes extra.
+        sched.db.reset_index_versions().await?;
         let search = sched.search.clone();
         tokio::task::spawn_blocking(move || search.delete_all()).await??;
         info!(target: "search", "index cleared for full rebuild");
-        sched.db.reset_index_versions().await?;
     }
     let report = crate::scanner::scan_once(&sched.db, &sched.search, &sched.books_dir, &sched.data_dir, sched.scan_workers, true).await?;
     let cached = crate::scanner::reindex_cached_books(&sched.db, &sched.search, &sched.data_dir, full).await?;

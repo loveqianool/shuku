@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show, type Component } from "solid-js";
 import { api, type Source } from "../lib/api";
 import { PICKER_SCRIPT } from "../lib/pickerScript";
+import { createSeq, errMsg } from "../lib/common";
 
 type Mode = "search" | "toc" | "content";
 type Format = "css" | "xpath";
@@ -140,21 +141,25 @@ const JsonNode: Component<{
   onPick: (segs: (string | number)[], value: unknown) => void;
 }> = (props) => {
   const [open, setOpen] = createSignal(props.depth < 2);
-  const isObj = props.value !== null && typeof props.value === "object";
-  const entries: [string, unknown][] = isObj
-    ? Array.isArray(props.value)
-      ? (props.value as unknown[]).map((v, i) => [String(i), v])
-      : Object.entries(props.value as Record<string, unknown>)
-    : [];
-  const summary = Array.isArray(props.value)
-    ? `Array(${props.value.length})`
-    : isObj
-      ? `Object(${entries.length})`
-      : jsonToString(props.value).slice(0, 60);
+  // 二次抓 JSON 时根节点组件不重挂、props.value 换成新数据：这些派生
+  // 必须是函数现算，不能是组件体一次性常量，否则树还显示上一份。
+  const isObj = () => props.value !== null && typeof props.value === "object";
+  const entries = (): [string, unknown][] =>
+    isObj()
+      ? Array.isArray(props.value)
+        ? (props.value as unknown[]).map((v, i) => [String(i), v])
+        : Object.entries(props.value as Record<string, unknown>)
+      : [];
+  const summary = () =>
+    Array.isArray(props.value)
+      ? `Array(${props.value.length})`
+      : isObj()
+        ? `Object(${entries().length})`
+        : jsonToString(props.value).slice(0, 60);
   return (
     <div class="json-node" style={{ "margin-left": `${props.depth * 14}px` }}>
       <div class="json-row" onClick={() => props.onPick(props.segs, props.value)}>
-        <Show when={isObj}>
+        <Show when={isObj()}>
           <button
             class="json-toggle"
             onClick={(e) => {
@@ -166,10 +171,10 @@ const JsonNode: Component<{
           </button>
         </Show>
         <span class="json-key">{props.label}</span>
-        <span class="muted">{summary}</span>
+        <span class="muted">{summary()}</span>
       </div>
-      <Show when={isObj && open()}>
-        <For each={entries}>
+      <Show when={isObj() && open()}>
+        <For each={entries()}>
           {([k, v]) => (
             <JsonNode
               label={Array.isArray(props.value) ? `[${k}]` : k}
@@ -208,13 +213,37 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
   let iframeRef: HTMLIFrameElement | undefined;
 
   // 按 props.sourceId 拉书源：放 createEffect 里，换源（hash 变但组件
-  // 不重挂）时重拉；以前是组件体里一次性 if，换源后还留着旧书源的规则。
+  // 不重挂）时重拉。无 sourceId（从顶栏进拾取页）或换源时先把上一
+  // 个书源的全部状态清掉——不清的话页面还显示 A 的规则，保存又写回 A。
+  const sourceSeq = createSeq();
+  const fetchSeq = createSeq();
+  const resetState = () => {
+    fetchSeq.invalidate();
+    setSource(null);
+    setUrl("");
+    setKeyword("");
+    setMode("search");
+    setFormat("css");
+    setRules({ ruleSearch: {}, ruleToc: {}, ruleContent: {} });
+    setArmed(null);
+    setHtml("");
+    setJsonData(null);
+    setFetchInfo("");
+    setLoading(false);
+    setError("");
+    setMsg("");
+    setPreviewRows([]);
+    setPreviewError("");
+  };
   createEffect(() => {
     const sid = props.sourceId;
+    const my = sourceSeq.next();
+    resetState();
     if (!sid) return;
     api
       .getSource(sid)
       .then((s) => {
+        if (!sourceSeq.isCurrent(my)) return;
         setSource(s);
         setUrl(s.searchUrl ?? "");
         setRules({
@@ -223,7 +252,9 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
           ruleContent: asRuleObject(s.ruleContent),
         });
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (sourceSeq.isCurrent(my)) setError(errMsg(e));
+      });
   });
 
   const postCmd = (cmd: Record<string, unknown>) => {
@@ -247,6 +278,7 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
     }
     if (d.kind === "pick") {
       const m = d.mode as Mode;
+      if (!(m in RULE_KEY) || typeof d.field !== "string" || typeof d.rule !== "string") return;
       const field = d.field as string;
       const rule = d.rule as string;
       setRules((r) => ({ ...r, [RULE_KEY[m]]: { ...r[RULE_KEY[m]], [field]: rule } }));
@@ -277,13 +309,21 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
       setError("先填页面地址（搜索页可带 {key} / {{key}} 模板）");
       return;
     }
+    const my = fetchSeq.next();
     setLoading(true);
     setError("");
     setMsg("");
     setPreviewRows([]);
+    setPreviewError("");
     setArmed(null);
+    // 先清旧快照：抓取中还留着上一页，用户可能在旧页面上点选，
+    // 规则和新页面对不上。
+    setHtml("");
+    setJsonData(null);
+    setFetchInfo("");
     try {
       const r = await api.pickerFetch({ url: u, keyword: keyword() || undefined });
+      if (!fetchSeq.isCurrent(my)) return;
       setFetchInfo(`HTTP ${r.status} · ${r.elapsed_ms} ms · ${(r.body.length / 1024).toFixed(0)} KB`);
       if (looksLikeJson(r.body)) {
         setJsonData(JSON.parse(r.body));
@@ -293,9 +333,9 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
         setHtml(injectPicker(r.body, originOf(u)));
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (fetchSeq.isCurrent(my)) setError(errMsg(e));
     } finally {
-      setLoading(false);
+      if (fetchSeq.isCurrent(my)) setLoading(false);
     }
   };
 
@@ -379,19 +419,28 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
     }
   };
 
+  const [saving, setSaving] = createSignal(false);
   const saveToSource = async () => {
+    // 防连点：新建书源时连点会建两个相同的。
+    if (saving()) return;
+    setSaving(true);
     setError("");
+    // 记下发起保存时的上下文：保存途中换了源/去了无源页，回来不要
+    // 把旧书源状态写进新页面。
+    const sidAtStart = props.sourceId;
+    const sourceAtStart = source();
+    const stillHere = () => props.sourceId === sidAtStart && source() === sourceAtStart;
     try {
       const r = rules();
-      if (source()) {
-        const s = source()!;
+      if (sourceAtStart) {
+        const s = sourceAtStart;
         await api.updateSource(s.id!, {
           ...s,
           ruleSearch: r.ruleSearch,
           ruleToc: r.ruleToc,
           ruleContent: r.ruleContent,
         });
-        setMsg("已保存到书源，去测试面板验证一下");
+        if (stillHere()) setMsg("已保存到书源，去测试面板验证一下");
       } else {
         // createSource returns only {id}; keep the payload we sent.
         const payload: Source = {
@@ -403,11 +452,15 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
           ruleContent: r.ruleContent,
         };
         const created = await api.createSource(payload);
-        setSource({ ...payload, id: created.id });
-        setMsg("已新建书源，去测试面板验证一下");
+        if (stillHere()) {
+          setSource({ ...payload, id: created.id });
+          setMsg("已新建书源，去测试面板验证一下");
+        }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (stillHere()) setError(errMsg(e));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -491,8 +544,8 @@ const Picker: Component<{ sourceId?: string }> = (props) => {
               预览提取
             </button>
             <button onClick={copyRules}>复制规则 JSON</button>
-            <button class="primary" onClick={saveToSource}>
-              {source() ? "保存到书源" : "保存为新书源"}
+            <button class="primary" onClick={saveToSource} disabled={saving()}>
+              {saving() ? "保存中…" : source() ? "保存到书源" : "保存为新书源"}
             </button>
             <Show when={source()}>
               <a href={`#/sources/${encodeURIComponent(source()!.id!)}/test`}>

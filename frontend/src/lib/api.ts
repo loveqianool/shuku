@@ -202,16 +202,32 @@ export interface Progress {
   offset: number;
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    // 默认 15 秒超时：以前没设 signal，网络挂住时请求永远不回，
-    // 前端一直转圈。调用方自带 signal 时不覆盖。
-    signal: init?.signal ?? AbortSignal.timeout(15000),
-    // 只在有 body 时发 Content-Type: application/json；以前 GET 也带，
-    // 无意义且可能触发不必要的 CORS 预检。
-    headers: { ...(init?.body ? { "Content-Type": "application/json" } : {}), ...(init?.headers ?? {}) },
-  });
+async function req<T>(path: string, init?: RequestInit, timeoutMs = 15000): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      // 默认 15 秒超时：以前没设 signal，网络挂住时请求永远不回，
+      // 前端一直转圈。慢接口（书源测试、picker 抓站、导入等要等后端
+      // 去抓外部站点的）由调用处传更长的 timeoutMs，免得后端还没
+      // 回、前端先掐断。调用方自带 signal 时不覆盖。
+      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
+      // 只在有 body 时发 Content-Type: application/json；以前 GET 也带，
+      // 无意义且可能触发不必要的 CORS 预检。
+      headers: { ...(init?.body ? { "Content-Type": "application/json" } : {}), ...(init?.headers ?? {}) },
+    });
+  } catch (e) {
+    // 超时/断网给中文信息：以前直接把英文 TimeoutError /
+    // "Failed to fetch" 抛到页面上。调用方主动取消（AbortError）
+    // 原样抛出，不冒充网络错误。
+    if (e instanceof DOMException && e.name === "TimeoutError") {
+      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒），网络或服务器响应太慢，请稍后重试`);
+    }
+    if (e instanceof TypeError) {
+      throw new Error("网络连接失败，请检查网络后重试");
+    }
+    throw e;
+  }
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -244,17 +260,18 @@ export const api = {
     req<Chapter>(`/api/books/${encodeURIComponent(id)}/chapters/${idx}`),
 
   search: (q: string, scope: SearchScope = "all", page = 1, page_size = 20, bookId?: string) =>
-    req<Page<SearchHit>>("/api/search" + qs({ q, scope, page, page_size, book_id: bookId })),
+    req<Page<SearchHit>>("/api/search" + qs({ q, scope, page, page_size, book_id: bookId }), undefined, 60000),
   listMatches: (bookId: string, q: string, page = 1, page_size = 500) =>
-    req<Page<BookMatch>>(`/api/books/${encodeURIComponent(bookId)}/matches${qs({ q, page, page_size })}`),
+    req<Page<BookMatch>>(`/api/books/${encodeURIComponent(bookId)}/matches${qs({ q, page, page_size })}`, undefined, 60000),
   suggest: (q: string) =>
     req<{ items: Suggestion[] }>("/api/suggest" + qs({ q })),
   semanticStatus: () => req<SemanticStatus>("/api/semantic/status"),
   semanticSearch: (vector: number[], top_k = 10) =>
-    req<{ items: SemanticHit[]; total: number }>("/api/semantic/search", {
-      method: "POST",
-      body: JSON.stringify({ vector, top_k }),
-    }),
+    req<{ items: SemanticHit[]; total: number }>(
+      "/api/semantic/search",
+      { method: "POST", body: JSON.stringify({ vector, top_k }) },
+      60000,
+    ),
 
   listSources: async (): Promise<Source[]> =>
     (await req<{ items: Source[]; total: number }>("/api/sources")).items,
@@ -264,16 +281,16 @@ export const api = {
     req<{ id: string }>(`/api/sources/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(s) }),
   deleteSource: (id: string) => req<void>(`/api/sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
   importSources: (sources: Source[]) =>
-    req<{ imported?: number }>("/api/sources/import", { method: "POST", body: JSON.stringify({ sources }) }),
-  exportSources: () => req<Source[]>("/api/sources/export"),
+    req<{ imported?: number }>("/api/sources/import", { method: "POST", body: JSON.stringify({ sources }) }, 120000),
+  exportSources: () => req<Source[]>("/api/sources/export", undefined, 60000),
   testSource: (id: string, body: { kind: TestKind; keyword?: string; book_url?: string; chapter_url?: string; force_refresh?: boolean; page?: number; max_pages?: number }) =>
-    req<TestResult>(`/api/sources/${encodeURIComponent(id)}/test`, { method: "POST", body: JSON.stringify(body) }),
+    req<TestResult>(`/api/sources/${encodeURIComponent(id)}/test`, { method: "POST", body: JSON.stringify(body) }, 180000),
   healthCheck: (id: string) =>
     req<TaskItem>(`/api/sources/${encodeURIComponent(id)}/health-check`, { method: "POST" }),
   subscribe: (url: string) =>
-    req<TaskItem>("/api/sources/subscribe", { method: "POST", body: JSON.stringify({ url }) }),
+    req<TaskItem>("/api/sources/subscribe", { method: "POST", body: JSON.stringify({ url }) }, 120000),
   pickerFetch: (body: { url: string; keyword?: string; headers?: Record<string, string> }) =>
-    req<PickerFetchResult>("/api/picker/fetch", { method: "POST", body: JSON.stringify(body) }),
+    req<PickerFetchResult>("/api/picker/fetch", { method: "POST", body: JSON.stringify(body) }, 120000),
 
   getProgress: (id: string) => req<Progress>(`/api/books/${encodeURIComponent(id)}/progress`),
   saveProgress: (id: string, p: Progress) =>
@@ -302,9 +319,9 @@ export const api = {
     req<{ ok: boolean }>(`/api/books/${encodeURIComponent(id)}/reading-time`, { method: "POST", body: JSON.stringify({ seconds }) }),
   readingStats: () => req<ReadingStats>("/api/stats"),
   checkChapterIssues: (id: string) =>
-    req<{ issues: ChapterIssue[] }>(`/api/books/${encodeURIComponent(id)}/chapter-issues`),
+    req<{ issues: ChapterIssue[] }>(`/api/books/${encodeURIComponent(id)}/chapter-issues`, undefined, 120000),
   listBooksWithChapterIssues: () =>
-    req<{ books: BookWithIssues[] }>("/api/books/chapter-issues"),
+    req<{ books: BookWithIssues[] }>("/api/books/chapter-issues", undefined, 180000),
   triggerChapterCheck: () =>
     req<TaskItem>("/api/tasks/chapter-check", { method: "POST" }),
   retryTask: (id: string) => req<void>(`/api/tasks/${encodeURIComponent(id)}/retry`, { method: "POST" }),
@@ -314,12 +331,15 @@ export const api = {
     req<{ ok?: boolean }>(`/api/tasks/rebuild-index`, { method: "POST", body: JSON.stringify({ pause_crawl }) }),
   // 解析下载：预览先抓取提取（多链接可能慢，给足超时），确认后入队下载。
   downloadPreview: (urls: string[], selector?: string, regex?: string) =>
-    req<{ groups: DownloadPreviewGroup[]; warnings: string[] }>("/api/download/preview", {
-      method: "POST",
-      body: JSON.stringify({ urls, selector: selector || undefined, regex: regex || undefined }),
-      // Pixiv series previews fetch chapters at a throttled pace.
-      signal: AbortSignal.timeout(600000),
-    }),
+    // Pixiv series previews fetch chapters at a throttled pace.
+    req<{ groups: DownloadPreviewGroup[]; warnings: string[] }>(
+      "/api/download/preview",
+      {
+        method: "POST",
+        body: JSON.stringify({ urls, selector: selector || undefined, regex: regex || undefined }),
+      },
+      600000,
+    ),
   downloadFetchOne: (body: {
     url: string;
     selector?: string;
@@ -327,10 +347,11 @@ export const api = {
     pixiv?: PixivItemRef | null;
     cool18?: string | null;
   }) =>
-    req<DownloadPreviewItem>("/api/download/fetch-one", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+    req<DownloadPreviewItem>(
+      "/api/download/fetch-one",
+      { method: "POST", body: JSON.stringify(body) },
+      180000,
+    ),
   downloadCreate: (job: DownloadJobReq) =>
     req<TaskItem>("/api/download", { method: "POST", body: JSON.stringify(job) }),
   pixivCookieStatus: () =>

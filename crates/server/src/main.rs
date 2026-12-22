@@ -111,19 +111,24 @@ async fn main() -> anyhow::Result<()> {
         cfg.scan_workers,
     ));
 
-    // Background workers: two independent SQLite-driven queues.
-    tokio::spawn(run_scan_worker(sched.clone()));
-    tokio::spawn(run_crawl_worker(sched.clone()));
-    tokio::spawn(crate::scheduler::run_update_worker(sched.clone(), cfg.update_check_interval_secs));
-    tokio::spawn(crate::scheduler::run_health_worker(sched.clone(), cfg.source_health_interval_secs));
-    tokio::spawn(crate::scheduler::run_cache_worker(
-        sched.clone(),
-        cfg.cache_prune_interval_secs,
-        cfg.cache_max_rows,
-        cfg.cache_max_mb * 1_000_000,
-        cfg.task_retention_days,
-        cfg.task_max_rows,
-    ));
+    // Background workers: two independent SQLite-driven queues plus
+    // periodic jobs, all supervised (a panic respawns the worker
+    // instead of silently losing that queue for the process life).
+    {
+        let (s1, s2, s3, s4, s5) = (sched.clone(), sched.clone(), sched.clone(), sched.clone(), sched.clone());
+        let (upd, health, prune, max_rows, max_mb, retention, task_rows) = (
+            cfg.update_check_interval_secs, cfg.source_health_interval_secs,
+            cfg.cache_prune_interval_secs, cfg.cache_max_rows, cfg.cache_max_mb,
+            cfg.task_retention_days, cfg.task_max_rows,
+        );
+        tokio::spawn(crate::scheduler::supervise("scan", move || run_scan_worker(s1.clone())));
+        tokio::spawn(crate::scheduler::supervise("crawl", move || run_crawl_worker(s2.clone())));
+        tokio::spawn(crate::scheduler::supervise("update", move || crate::scheduler::run_update_worker(s3.clone(), upd)));
+        tokio::spawn(crate::scheduler::supervise("health", move || crate::scheduler::run_health_worker(s4.clone(), health)));
+        tokio::spawn(crate::scheduler::supervise("cache", move || {
+            crate::scheduler::run_cache_worker(s5.clone(), prune, max_rows, max_mb * 1_000_000, retention, task_rows)
+        }));
+    }
 
     // Filesystem watcher (best-effort): keep the handle alive for the run.
     let _watcher = match scanner::start_watcher(database.clone(), &cfg.books_dir) {

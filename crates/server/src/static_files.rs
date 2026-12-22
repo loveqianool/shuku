@@ -4,7 +4,7 @@
 
 use crate::api::AppState;
 use axum::extract::State;
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 
 #[cfg(frontend_dist)]
@@ -53,7 +53,7 @@ fn cache_control(path: &str) -> &'static str {
     }
 }
 
-pub async fn serve(State(_state): State<AppState>, uri: Uri) -> Response {
+pub async fn serve(State(_state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path();
     if path.starts_with("/api/") {
         return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": "unknown api route" }))).into_response();
@@ -70,15 +70,26 @@ pub async fn serve(State(_state): State<AppState>, uri: Uri) -> Response {
             }
         });
         if let Some(f) = file {
-            let body = f.contents().to_vec();
             let p = f.path().to_str().unwrap_or("index.html");
+            // ETag from content hash; body is the embedded &'static
+            // bytes (no per-request copy of MB-sized JS).
+            let bytes = f.contents();
+            let mut h = crate::cache::fnv1a_64(p) ^ (bytes.len() as u64);
+            for b in bytes.iter().take(4096).chain(bytes.iter().rev().take(4096)) {
+                h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+            }
+            let etag = format!("\"{h:016x}\"");
+            if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+                return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache_control(p).to_string())]).into_response();
+            }
             return (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, content_type(p)),
-                    (header::CACHE_CONTROL, cache_control(p)),
+                    (header::CONTENT_TYPE, content_type(p).to_string()),
+                    (header::CACHE_CONTROL, cache_control(p).to_string()),
+                    (header::ETAG, etag),
                 ],
-                body,
+                axum::body::Body::from(f.contents()),
             )
                 .into_response();
         }

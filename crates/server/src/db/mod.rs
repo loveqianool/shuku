@@ -218,6 +218,14 @@ impl Database {
         self.call_db(move |c| {
                 c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-64000; PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY;")?;
                 c.execute_batch(&sql)?;
+                // A task still 'running' at open belonged to a worker
+                // that died with the previous process; claim_task never
+                // reclaims 'running', so reset to pending or it is a
+                // permanent zombie in the tasks UI.
+                c.execute_batch(
+                    "UPDATE scan_tasks SET status='pending', next_retry_at=0 WHERE status='running';\
+                     UPDATE crawl_tasks SET status='pending', next_retry_at=0 WHERE status='running'",
+                )?;
                 // 002: drop indexes that duplicate UNIQUE constraints.
                 c.execute_batch(MIGRATION_002_SQL)?;
                 // Indexes for hot paths (idempotent; old DBs pick them up).
@@ -470,7 +478,7 @@ impl Database {
     }
 
     /// Publish a whole scan batch in ONE SQLite transaction: one commit
-    /// instead of one per book. With WAL + FULL synchronous mode every
+    /// instead of one per book. With WAL (synchronous=NORMAL) every
     /// commit is an fsync, and a 200-book scan was spending most of its
     /// wall time on 400 fsyncs (upsert + chapters each), not on parsing
     /// or indexing. `chapters` is (book_id, titles) per book.
@@ -553,11 +561,13 @@ impl Database {
             .await
     }
 
-    pub async fn all_book_paths(&self) -> Result<Vec<(String, String, i64, i64, String)>> {
+    /// (id, path, mtime, size, index_version, status), newest first so
+    /// the scanner keeps the freshest row when a path has duplicates.
+    pub async fn all_book_paths(&self) -> Result<Vec<(String, String, i64, i64, i64, String)>> {
         self.call_db(move |c| {
-                let mut stmt = c.prepare("SELECT id, path, mtime, index_version, status FROM books WHERE source='local' AND path IS NOT NULL")?;
+                let mut stmt = c.prepare("SELECT id, path, mtime, size, index_version, status FROM books WHERE source='local' AND path IS NOT NULL ORDER BY updated_at DESC")?;
                 let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
@@ -767,17 +777,6 @@ impl Database {
             .await
     }
 
-    /// (id, source, chapter_count) for every book, id order.
-    pub async fn list_all_book_ids(&self) -> Result<Vec<(String, String, i64)>> {
-        self.call_db(move |c| {
-                let mut stmt = c.prepare("SELECT id, source, chapter_count FROM books ORDER BY id")?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows)
-            })
-            .await
-    }
 
     /// (idx, title) for one book, in chapter order.
     pub async fn list_chapter_titles(&self, book_id: &str) -> Result<Vec<(i64, String)>> {
@@ -912,11 +911,12 @@ impl Database {
     /// bookmarks and tags keep working; the scanner matches by path).
     pub async fn update_book_path_title(&self, id: &str, path: &str, title: &str) -> Result<()> {
         let (id, path, title) = (id.to_string(), path.to_string(), title.to_string());
+        let pinyin = crate::search::pinyin_text(&title);
         let now = chrono::Utc::now().timestamp();
         self.call_db(move |c| {
             c.execute(
-                "UPDATE books SET path=?1, title=?2, updated_at=?3 WHERE id=?4",
-                params![path, title, now, id],
+                "UPDATE books SET path=?1, title=?2, title_pinyin=?3, updated_at=?4 WHERE id=?5",
+                params![path, title, pinyin, now, id],
             )?;
             Ok(())
         })
@@ -1050,6 +1050,7 @@ impl Database {
     }
 
     // ---------- source_cache ----------
+    #[cfg(test)]
     pub async fn cache_get(&self, url_hash: &str, now: i64) -> Result<Option<(String, String)>> {
         let url_hash = url_hash.to_string();
         self.call_db(move |c| {
@@ -1171,10 +1172,11 @@ impl Database {
                         // re-checks, so the split across tables stays fair.
                         let oldest: Option<(String, i64)> = c
                             .query_row(
-                                "SELECT 'scan_tasks', MIN(created_at) FROM scan_tasks WHERE status IN ('done','failed') \
-                                 UNION ALL \
-                                 SELECT 'crawl_tasks', MIN(created_at) FROM crawl_tasks WHERE status IN ('done','failed') \
-                                 ORDER BY 2 ASC LIMIT 1",
+                                "SELECT t, m FROM (\
+                                   SELECT 'scan_tasks' AS t, MIN(created_at) AS m FROM scan_tasks WHERE status IN ('done','failed') \
+                                   UNION ALL \
+                                   SELECT 'crawl_tasks', MIN(created_at) FROM crawl_tasks WHERE status IN ('done','failed')) \
+                                 WHERE m IS NOT NULL ORDER BY m ASC LIMIT 1",
                                 [],
                                 |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?)),
                             )
@@ -1203,12 +1205,8 @@ impl Database {
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let key = key.to_string();
         self.call_db(move |c| {
-            let mut stmt = c.prepare("SELECT value FROM settings WHERE key=?1")?;
-            let mut rows = stmt.query(params![key])?;
-            match rows.next()? {
-                Some(r) => Ok(Some(r.get(0)?)),
-                None => Ok(None),
-            }
+            Ok(c.query_row("SELECT value FROM settings WHERE key=?1", params![key], |r| r.get(0))
+                .optional()?)
         })
         .await
     }
@@ -1315,10 +1313,19 @@ impl Database {
                         .query_row(&format!("SELECT attempts FROM {table} WHERE id=?1"), params![id], |r| r.get(0))
                         .optional()?
                         .unwrap_or(0);
-                    let backoff = 60 * 2_i64.pow(attempts.min(6) as u32);
+                    // Cap retries: a poison task (permanently failing
+                    // source) must not loop forever. Past the cap it
+                    // stays 'failed' with a retry time that never
+                    // arrives; manual retry resets attempts (below).
+                    const MAX_ATTEMPTS: i64 = 10;
+                    let backoff = if attempts + 1 >= MAX_ATTEMPTS {
+                        i64::MAX / 2
+                    } else {
+                        60 * 2_i64.pow(attempts.min(6) as u32)
+                    };
                     c.execute(
                         &format!("UPDATE {table} SET status='failed', attempts=attempts+1, next_retry_at=?1, error=?2, updated_at=?3 WHERE id=?4"),
-                        params![now + backoff, msg, now, id],
+                        params![now.saturating_add(backoff), msg, now, id],
                     )?;
                 }
                 Ok(())
@@ -1336,7 +1343,7 @@ impl Database {
                 // asked for an immediate retry.
                 let n = if status == "pending" {
                     c.execute(
-                        &format!("UPDATE {table} SET status=?1, next_retry_at=0, updated_at=?2 WHERE id=?3"),
+                        &format!("UPDATE {table} SET status=?1, next_retry_at=0, attempts=0, updated_at=?2 WHERE id=?3"),
                         params![status, now, id],
                     )?
                 } else {
@@ -1745,11 +1752,11 @@ fn replace_chapters_tx(
     now: i64,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM chapters WHERE book_id=?1", params![book_id])?;
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO chapters(book_id, idx, title, char_count, created_at) VALUES(?1,?2,?3,?4,?5)",
+    )?;
     for (i, (t, chars)) in titles.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO chapters(book_id, idx, title, char_count, created_at) VALUES(?1,?2,?3,?4,?5)",
-            params![book_id, i as i64, t, chars, now],
-        )?;
+        stmt.execute(params![book_id, i as i64, t, chars, now])?;
     }
     Ok(())
 }
@@ -1832,6 +1839,61 @@ mod tests {
         for t in ["books", "chapters", "sources", "source_cache", "scan_tasks", "crawl_tasks", "bookmarks", "reading_progress", "tags"] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }
+    }
+
+    #[tokio::test]
+    async fn prune_tasks_works_when_one_table_has_no_terminal_tasks() {
+        let db = Database::open_in_memory().await.unwrap();
+        // scan_tasks: no terminal rows (MIN is NULL); crawl_tasks: 600
+        // done rows over a cap of 10. The NULL must not stop pruning.
+        let now = chrono::Utc::now().timestamp();
+        db.call_db(move |c| {
+            for i in 0..600 {
+                c.execute(
+                    "INSERT INTO crawl_tasks(id,type,status,payload,attempts,next_retry_at,error,created_at,updated_at) VALUES(?1,'crawl','done','{}',0,0,'',?2,?2)",
+                    params![format!("t{i}"), now - 600 + i],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (_, overflow) = db.prune_tasks(3650, 10).await.unwrap();
+        assert!(overflow >= 590, "overflow={overflow}");
+    }
+
+    #[tokio::test]
+    async fn failed_task_stops_retrying_after_max_attempts() {
+        let db = Database::open_in_memory().await.unwrap();
+        let id = db.enqueue_task("crawl_tasks", "crawl", "{}").await.unwrap();
+        for _ in 0..12 {
+            let claimed = db.claim_task("crawl_tasks").await.unwrap();
+            if claimed.is_none() {
+                break;
+            }
+            db.finish_task("crawl_tasks", &id, false, "boom").await.unwrap();
+            // Fast-forward the backoff so the next claim can happen.
+            db.call_db(|c| {
+                c.execute("UPDATE crawl_tasks SET next_retry_at=0 WHERE next_retry_at < 100000000000", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        assert!(db.claim_task("crawl_tasks").await.unwrap().is_none(), "poison task must stop");
+        // Manual retry revives it with attempts reset.
+        db.set_task_status("crawl_tasks", &id, "pending").await.unwrap();
+        assert!(db.claim_task("crawl_tasks").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn migrate_resets_zombie_running_tasks() {
+        let db = Database::open_in_memory().await.unwrap();
+        let id = db.enqueue_task("scan_tasks", "scan", "{}").await.unwrap();
+        db.set_task_status("scan_tasks", &id, "running").await.unwrap();
+        db.migrate().await.unwrap();
+        let claimed = db.claim_task("scan_tasks").await.unwrap();
+        assert_eq!(claimed.map(|t| t.id), Some(id));
     }
 
     #[tokio::test]

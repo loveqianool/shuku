@@ -40,6 +40,47 @@ pub struct ExtractedPage {
     pub char_count: usize,
 }
 
+pub fn paragraphs_char_count(paragraphs: &[String]) -> usize {
+    paragraphs.iter().map(|p| p.chars().count()).sum()
+}
+
+impl ExtractedPage {
+    pub fn new(title: String, paragraphs: Vec<String>) -> Self {
+        let char_count = paragraphs_char_count(&paragraphs);
+        Self { title, paragraphs, char_count }
+    }
+}
+
+/// Serialized request throttle shared by the site plugins. The guard
+/// is held for the whole request: waiting callers have not reserved a
+/// future slot, so cancelling one does not make later requests queue
+/// behind a slot nobody used. The next slot is set only once this
+/// request actually starts.
+pub(crate) struct Throttle {
+    state: std::sync::OnceLock<tokio::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl Throttle {
+    pub(crate) const fn new() -> Self {
+        Self { state: std::sync::OnceLock::new() }
+    }
+
+    pub(crate) async fn wait<F: FnOnce() -> std::time::Duration>(
+        &self,
+        interval: F,
+    ) -> tokio::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        let mut guard = self.state.get_or_init(|| tokio::sync::Mutex::new(None)).lock().await;
+        if let Some(next) = *guard {
+            let now = std::time::Instant::now();
+            if next > now {
+                tokio::time::sleep(next - now).await;
+            }
+        }
+        *guard = Some(std::time::Instant::now() + interval());
+        guard
+    }
+}
+
 /// Extract title / author / cleaned paragraphs from one fetched page.
 /// Blocking (HTML parse): call from spawn_blocking.
 pub fn extract_page(html: &str, base: &Url, spec: &ExtractSpec) -> Result<ExtractedPage> {
@@ -54,11 +95,6 @@ pub fn extract_page(html: &str, base: &Url, spec: &ExtractSpec) -> Result<Extrac
         generic_paragraphs(&doc, base)
     };
     let mut paragraphs = clean_paragraphs(raw_paras);
-    if paragraphs.is_empty() {
-        return Err(anyhow!(
-            "no text extracted (selector/regex matched nothing, or page has no readable block)"
-        ));
-    }
     let title = guess_title(&doc);
     // The heading is written separately in the txt; strip it from a
     // first paragraph that repeats it (h2 inside the content block,
@@ -71,12 +107,14 @@ pub fn extract_page(html: &str, base: &Url, spec: &ExtractSpec) -> Result<Extrac
         }
         paragraphs.retain(|p| !p.is_empty());
     }
-    let char_count = paragraphs.iter().map(|p| p.chars().count()).sum();
-    Ok(ExtractedPage {
-        title,
-        paragraphs,
-        char_count,
-    })
+    // Check after stripping the repeated title: a page whose only
+    // extracted text was its heading has no body to download.
+    if paragraphs.is_empty() {
+        return Err(anyhow!(
+            "no text extracted (selector/regex matched nothing, or page has no readable block)"
+        ));
+    }
+    Ok(ExtractedPage::new(title, paragraphs))
 }
 
 /// Regex mode: match against the raw HTML, take capture group 1 (or the
@@ -112,24 +150,31 @@ fn generic_paragraphs(doc: &Html, base: &Url) -> Vec<String> {
     let Ok(block_sel) = Selector::parse("article, main, section, div, td, blockquote") else {
         return Vec::new();
     };
-    let Ok(link_sel) = Selector::parse("a") else {
-        return Vec::new();
-    };
     const SKIP_HINTS: &[&str] = &[
-        "nav",
-        "menu",
-        "sidebar",
-        "side-bar",
-        "footer",
-        "header",
-        "comment",
-        "share",
-        "related",
-        "recommend",
-        "breadcrumb",
-        "pagination",
-        "toolbar",
+        "nav", "menu", "sidebar", "side-bar", "footer", "header", "comment", "share",
+        "related", "recommend", "breadcrumb", "pagination", "toolbar",
     ];
+    // One post-order pass computing (text_len, link_len) per node.
+    // Collecting el.text() for every candidate re-walks nested blocks
+    // and is quadratic on deep pages. Descendants are preorder, so
+    // reverse order visits children before their parents.
+    let nodes: Vec<_> = doc.tree.root().descendants().collect();
+    let mut totals: std::collections::HashMap<_, (usize, usize)> =
+        std::collections::HashMap::with_capacity(nodes.len());
+    for node in nodes.iter().rev() {
+        let mut total = totals.get(&node.id()).copied().unwrap_or((0, 0));
+        if let Some(text) = node.value().as_text() {
+            total.0 += text.chars().filter(|c| !c.is_whitespace()).count();
+        } else if node.value().as_element().is_some_and(|el| el.name() == "a") {
+            total.1 = total.0;
+        }
+        totals.insert(node.id(), total);
+        if let Some(parent) = node.parent() {
+            let entry = totals.entry(parent.id()).or_insert((0, 0));
+            entry.0 += total.0;
+            entry.1 += total.1;
+        }
+    }
     struct Cand<'a> {
         el: scraper::ElementRef<'a>,
         score: f64,
@@ -147,21 +192,10 @@ fn generic_paragraphs(doc: &Html, base: &Url) -> Vec<String> {
         if SKIP_HINTS.iter().any(|h| hint.contains(h)) {
             continue;
         }
-        let text: String = el.text().collect();
-        let text_len = text.chars().filter(|c| !c.is_whitespace()).count();
+        let (text_len, link_len) = totals.get(&el.id()).copied().unwrap_or((0, 0));
         if text_len < 200 {
             continue;
         }
-        let link_len: usize = el
-            .select(&link_sel)
-            .map(|a| {
-                a.text()
-                    .collect::<String>()
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .count()
-            })
-            .sum();
         let density = link_len as f64 / text_len as f64;
         if density > 0.5 {
             continue;
@@ -170,11 +204,7 @@ fn generic_paragraphs(doc: &Html, base: &Url) -> Vec<String> {
         if matches!(v.name(), "article" | "main") {
             score *= 1.5;
         }
-        cands.push(Cand {
-            el,
-            score,
-            text_len,
-        });
+        cands.push(Cand { el, score, text_len });
     }
     if cands.is_empty() {
         // Nothing block-like: fall back to the whole body text lines.
@@ -186,11 +216,13 @@ fn generic_paragraphs(doc: &Html, base: &Url) -> Vec<String> {
     let best = cands.iter().map(|c| c.score).fold(0.0f64, f64::max);
     // Tightest block that still holds most of the best score: avoids
     // picking the page wrapper (story + sidebar) over the story block.
-    let pick = cands
+    let Some(pick) = cands
         .iter()
         .filter(|c| c.score >= best * 0.8)
         .min_by_key(|c| c.text_len)
-        .unwrap();
+    else {
+        return Vec::new();
+    };
     crate::source::paragraphs_in_block(pick.el, base)
         .into_iter()
         .filter_map(|p| p.text)
@@ -299,7 +331,13 @@ pub fn sanitize_filename(name: &str) -> String {
         }
     }
     let s = s.trim().trim_matches('.').trim().to_string();
-    let s: String = s.chars().take(120).collect();
+    // Cap by bytes as well as chars: 120 Chinese chars are 360 bytes,
+    // over the 255-byte filename limit. 200 leaves room for ".txt"
+    // plus unique_path's " (n)" suffix.
+    let mut s: String = s.chars().take(120).collect();
+    while s.len() > 200 {
+        s.pop();
+    }
     let s = s.trim().to_string();
     if s.is_empty() {
         "未命名下载.txt".to_string()
@@ -315,7 +353,11 @@ pub fn unique_path(dir: &std::path::Path, filename: &str) -> std::path::PathBuf 
     if !first.exists() {
         return first;
     }
-    let stem = filename.strip_suffix(".txt").unwrap_or(filename);
+    let mut stem = filename.strip_suffix(".txt").unwrap_or(filename).to_string();
+    while stem.len() > 220 {
+        stem.pop();
+    }
+    let stem = stem.as_str();
     for n in 2..1000 {
         let cand = dir.join(format!("{stem} ({n}).txt"));
         if !cand.exists() {
@@ -373,10 +415,25 @@ pub fn assemble_txt(sections: &[(String, Vec<(String, Vec<String>)>)]) -> String
 
 /// First ~200 chars of the text, for the preview list.
 pub fn snippet(paragraphs: &[String]) -> String {
-    let joined = paragraphs.join(" ");
-    let mut s: String = joined.chars().take(200).collect();
-    if joined.chars().count() > 200 {
-        s.push('…');
+    let mut s = String::new();
+    let mut count = 0usize;
+    for (i, p) in paragraphs.iter().enumerate() {
+        if i > 0 {
+            if count >= 200 {
+                s.push('…');
+                return s;
+            }
+            s.push(' ');
+            count += 1;
+        }
+        for c in p.chars() {
+            if count >= 200 {
+                s.push('…');
+                return s;
+            }
+            s.push(c);
+            count += 1;
+        }
     }
     s
 }
@@ -423,18 +480,24 @@ pub struct DownloadFile {
 
 impl DownloadFile {
     pub fn normalized_sections(&self) -> Vec<DownloadSection> {
-        if !self.sections.is_empty() {
+        if self.sections.is_empty() {
+            return vec![DownloadSection { subtitle: String::new(), items: self.items.clone() }];
+        }
+        if self.items.is_empty() {
             return self.sections.clone();
         }
-        vec![DownloadSection { subtitle: String::new(), items: self.items.clone() }]
+        // Both shapes present: keep the flat items as a leading
+        // unnamed section instead of silently dropping them.
+        let mut sections = vec![DownloadSection {
+            subtitle: String::new(),
+            items: self.items.clone(),
+        }];
+        sections.extend(self.sections.iter().cloned());
+        sections
     }
 
     pub fn item_count(&self) -> usize {
-        if !self.sections.is_empty() {
-            self.sections.iter().map(|s| s.items.len()).sum()
-        } else {
-            self.items.len()
-        }
+        self.items.len() + self.sections.iter().map(|s| s.items.len()).sum::<usize>()
     }
 }
 
@@ -496,6 +559,7 @@ impl DownloadJob {
 
 /// One fetched+extracted page; `cached` says it came from the
 /// extraction cache instead of the network.
+#[derive(Debug, Clone)]
 pub struct FetchedPage {
     pub page: ExtractedPage,
     pub cached: bool,
@@ -527,6 +591,23 @@ fn extract_cache() -> &'static std::sync::Mutex<CacheInner> {
     })
 }
 
+pub(crate) fn pixiv_cache_key(cookie: &str, novel_id: &str, page: Option<usize>) -> String {
+    // Fingerprint, not the cookie itself: switching accounts must not
+    // serve the previous account's cached content.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cookie.trim().hash(&mut h);
+    format!(
+        "pixiv:{:x}:{novel_id}:{}",
+        h.finish(),
+        page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
+    )
+}
+
+pub(crate) fn cool18_cache_key(bbs: &str, tid: &str) -> String {
+    format!("cool18:{bbs}:{tid}")
+}
+
 fn cache_key(url: &str, spec: &ExtractSpec) -> String {
     format!(
         "{url}\0{}\0{}",
@@ -547,7 +628,7 @@ fn cache_get(key: &str) -> Option<ExtractedPage> {
     Some(page.clone())
 }
 
-fn cache_put(key: String, page: &ExtractedPage) {
+pub(crate) fn cache_put(key: String, page: &ExtractedPage) {
     if page.char_count > CACHE_MAX_CHARS {
         return;
     }
@@ -578,12 +659,8 @@ pub async fn fetch_and_extract(
 ) -> Result<FetchedPage> {
     let url = &item.url;
     let key = match (&item.pixiv, &item.cool18) {
-        (Some(px), _) => format!(
-            "pixiv:{}:{}",
-            px.novel_id,
-            px.page.map(|p| p.to_string()).unwrap_or_else(|| "all".into())
-        ),
-        (None, Some(tid)) => format!("cool18:{tid}"),
+        (Some(px), _) => pixiv_cache_key(pixiv_cookie, &px.novel_id, px.page),
+        (None, Some(tid)) => cool18_cache_key(&crate::cool18::bbs_of(url), tid),
         (None, None) => cache_key(url, spec),
     };
     if let Some(page) = cache_get(&key) {
@@ -592,16 +669,13 @@ pub async fn fetch_and_extract(
     let page = match (&item.pixiv, &item.cool18) {
         (Some(px), _) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
         (None, Some(tid)) => {
-            let bbs = crate::cool18::parse_cool18_url(url)
-                .map(|r| match r {
-                    crate::cool18::Cool18Ref::Thread { bbs, .. } => bbs,
-                    crate::cool18::Cool18Ref::Search { bbs, .. } => bbs,
-                })
-                .unwrap_or_else(|| "bbs4".to_string());
-            crate::cool18::fetch_item(engine, &bbs, tid).await?
+            crate::cool18::fetch_item(engine, &crate::cool18::bbs_of(url), tid).await?
         }
         (None, None) => {
-            let (_status, html) = engine.fetch_url(url, None).await?;
+            let (status, html) = engine.fetch_url(url, None).await?;
+            if !(200..300).contains(&status) {
+                return Err(anyhow!("链接返回 HTTP {status}，不是可下载的正文页"));
+            }
             let base = Url::parse(url).map_err(|_| anyhow!("invalid url {url:?}"))?;
             let spec_owned = spec.clone();
             tokio::task::spawn_blocking(move || extract_page(&html, &base, &spec_owned))
@@ -615,7 +689,7 @@ pub async fn fetch_and_extract(
 
 /// Fetch+extract many URLs with bounded concurrency, preserving input
 /// order. The engine's per-domain bucket still applies underneath, so
-/// same-site batches stay polite.
+/// same-site batches stay polite. Identical items are fetched once.
 pub async fn fetch_many(
     engine: std::sync::Arc<crate::source::Engine>,
     items: Vec<DownloadItem>,
@@ -623,26 +697,55 @@ pub async fn fetch_many(
     pixiv_cookie: String,
 ) -> Vec<Result<FetchedPage>> {
     const CONCURRENCY: usize = 4;
-    let mut out: Vec<Result<FetchedPage>> = Vec::with_capacity(items.len());
-    for chunk in items.chunks(CONCURRENCY) {
-        let mut handles = Vec::with_capacity(chunk.len());
-        for item in chunk {
-            let engine = engine.clone();
-            let spec = spec.clone();
-            let item = item.clone();
-            let cookie = pixiv_cookie.clone();
-            handles.push(tokio::spawn(async move {
-                fetch_and_extract(&engine, &item, &spec, &cookie).await
-            }));
-        }
-        for h in handles {
-            match h.await {
-                Ok(r) => out.push(r),
-                Err(e) => out.push(Err(anyhow!("download task failed: {e}"))),
+    // Dedupe identical items (same URL / plugin marker) up front.
+    let mut uniq_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut uniq: Vec<DownloadItem> = Vec::new();
+    let mut mapping: Vec<usize> = Vec::with_capacity(items.len());
+    for item in &items {
+        let key = match (&item.pixiv, &item.cool18) {
+            (Some(px), _) => format!("pixiv:{}:{:?}", px.novel_id, px.page),
+            (None, Some(tid)) => format!("cool18:{}:{tid}", crate::cool18::bbs_of(&item.url)),
+            (None, None) => item.url.clone(),
+        };
+        let idx = *uniq_index.entry(key).or_insert_with(|| {
+            uniq.push(item.clone());
+            uniq.len() - 1
+        });
+        mapping.push(idx);
+    }
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, item) in uniq.into_iter().enumerate() {
+        let engine = engine.clone();
+        let spec = spec.clone();
+        let cookie = pixiv_cookie.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            (idx, fetch_and_extract(&engine, &item, &spec, &cookie).await)
+        });
+    }
+    let mut results: Vec<Option<Result<FetchedPage>>> = Vec::new();
+    results.resize_with(mapping.iter().max().map(|m| m + 1).unwrap_or(0), || None);
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((idx, r)) => results[idx] = Some(r),
+            Err(e) => {
+                // A panicked task loses its index; fill the first hole.
+                if let Some(slot) = results.iter_mut().find(|r| r.is_none()) {
+                    *slot = Some(Err(anyhow!("download task failed: {e}")));
+                }
             }
         }
     }
-    out
+    mapping
+        .iter()
+        .map(|&idx| match &results[idx] {
+            Some(Ok(page)) => Ok(page.clone()),
+            Some(Err(e)) => Err(anyhow!("{e}")),
+            None => Err(anyhow!("download task failed")),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -741,6 +844,9 @@ mod tests {
         assert_eq!(sanitize_filename("a/b:c*d?e"), "b c d e.txt");
         assert_eq!(sanitize_filename(" "), "未命名下载.txt");
         assert_eq!(sanitize_filename("书名.epub"), "书名.txt");
+        // Long Chinese names are capped by bytes, not just chars.
+        let long = sanitize_filename(&"长".repeat(120));
+        assert!(long.len() <= 205, "{}", long.len());
         let dir = std::env::temp_dir().join(format!("shuku-dl-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("书.txt"), "x").unwrap();
@@ -783,4 +889,40 @@ mod tests {
         ]);
         assert_eq!(cleaned, vec!["第一章 开始", "他走进房间", "看见了她。"]);
     }
+
+    #[test]
+    fn title_only_page_is_empty_and_snippet_caps() {
+        let html = "<html><head><title>只有标题</title></head><body><article class=\"text-body\"><h2>只有标题</h2></article></body></html>";
+        let spec = ExtractSpec { selector: Some("article.text-body".into()), regex: None };
+        assert!(extract_page(html, &base(), &spec).is_err());
+        let paras = vec!["长".repeat(300), "尾".to_string()];
+        let snip = snippet(&paras);
+        assert_eq!(snip.chars().count(), 201);
+        assert!(snip.ends_with('…'));
+        assert_eq!(snippet(&["短".into()]), "短");
+    }
+
+    #[test]
+    fn flat_items_not_dropped_when_sections_present() {
+        let item = |url: &str| DownloadItem {
+            url: url.into(),
+            title: String::new(),
+            pixiv: None,
+            cool18: None,
+        };
+        let file = DownloadFile {
+            filename: "书".into(),
+            items: vec![item("https://a/1")],
+            sections: vec![DownloadSection {
+                subtitle: "卷一".into(),
+                items: vec![item("https://a/2")],
+            }],
+        };
+        assert_eq!(file.item_count(), 2);
+        let sections = file.normalized_sections();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].items[0].url, "https://a/1");
+        assert_eq!(sections[1].subtitle, "卷一");
+    }
 }
+

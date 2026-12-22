@@ -67,25 +67,31 @@ pub struct PreviewRow {
     pub cool18: Option<String>,
 }
 
-impl PreviewRow {
-    pub fn failed(url: &str, error: String) -> Self {
+impl Default for PreviewRow {
+    fn default() -> Self {
         PreviewRow {
-            url: url.to_string(),
-            ok: false,
+            url: String::new(),
+            ok: true,
             title: String::new(),
             author: String::new(),
             char_count: 0,
             snippet: String::new(),
             paragraphs: Vec::new(),
             cached: false,
-            error,
+            error: String::new(),
             script: String::new(),
-            checked: false,
+            checked: true,
             pixiv: None,
             pages: Vec::new(),
             page_count: 0,
             cool18: None,
         }
+    }
+}
+
+impl PreviewRow {
+    pub fn failed(url: &str, error: String) -> Self {
+        PreviewRow { url: url.to_string(), ok: false, checked: false, error, ..Default::default() }
     }
 }
 
@@ -175,25 +181,14 @@ fn random_interval() -> std::time::Duration {
     std::time::Duration::from_millis(min + nanos % (max - min + 1))
 }
 
-async fn throttle() {
-    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let wait = {
-        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        let slot = match *next {
-            Some(t) if t > now => t,
-            _ => now,
-        };
-        *next = Some(slot + random_interval());
-        slot.duration_since(now)
-    };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
-    }
+static THROTTLE: crate::download::Throttle = crate::download::Throttle::new();
+
+async fn throttle() -> tokio::sync::MutexGuard<'static, Option<std::time::Instant>> {
+    THROTTLE.wait(random_interval).await
 }
 
 async fn api_get(engine: &Engine, cookie: &str, path: &str) -> Result<Value> {
-    throttle().await;
+    let _guard = throttle().await;
     let url = format!("https://www.pixiv.net{path}");
     let (status, body) = engine.fetch_url(&url, Some(&headers(cookie))).await?;
     if status == 401 || status == 403 {
@@ -301,8 +296,8 @@ fn replace_markup<F: Fn(&str) -> String>(s: &str, open: &str, close: &str, f: F)
 
 /// Detect 简体 vs 繁体 by counting distinctive characters.
 pub fn detect_script(text: &str) -> &'static str {
-    const TRAD: &str = "們這裡麼國時會說過還進遠運邊達選適遺鄰醫釋鐘鐵錢門問間開關聞聲聽職聰聯肅寫實將專屬層屬歲島嶺巖幫幹幾庫應廣廈廳廠廢張強彈彌彎錄徹徵德總憐應懷懼戀戰戲戶拋擔據擋擁擇擊擠擬擴擺擾攏攔攜攝敵數斂斃斷舊書晝曆曉曬會術條來楊構槍樂樁橋機橫檔檢歡權歐歎歡歲歷歸殘殼毀氣沒沖況決況沒淚淨涼減湊湯灣濕滿滾滯漸漁潑潔潛潤潰澆澤濁濃濕濟濤澇淵漁";
-    const SIMP: &str = "们这里么国时会说过还进远运边达选适遗邻医释钟铁钱门问间开关闻声听职聪联肃写实将专属层属岁岛岭岩帮干几库应广厦厅厂废张强弹弥弯录彻征德总怜应怀惧恋战戏户抛担据挡拥择击挤拟扩摆扰拢拦携摄敌数敛毙断旧书昼历晓晒会术条来杨构枪乐桩桥机横档检欢权欧叹欢岁历归残壳毁气没冲况决泪净凉减凑汤湾湿满滚滞渐渔泼洁潜润溃浇泽浊浓济涛涝渊";
+    const TRAD: &str = "們這裡麼國時會說過還進遠運邊達選適遺鄰醫釋鐘鐵錢門問間開關聞聲聽職聰聯肅寫實將專屬層屬歲島嶺巖幫幹幾庫應廣廈廳廠廢張強彈彌彎錄徹徵總憐應懷懼戀戰戲戶拋擔據擋擁擇擊擠擬擴擺擾攏攔攜攝敵數斂斃斷舊書晝曆曉曬會術條來楊構槍樂樁橋機橫檔檢歡權歐歎歡歲歷歸殘殼毀氣沒沖況決況沒淚淨涼減湊湯灣濕滿滾滯漸漁潑潔潛潤潰澆澤濁濃濕濟濤澇淵漁";
+    const SIMP: &str = "们这里么国时会说过还进远运边达选适遗邻医释钟铁钱门问间开关闻声听职聪联肃写实将专属层属岁岛岭岩帮干几库应广厦厅厂废张强弹弥弯录彻征总怜应怀惧恋战戏户抛担据挡拥择击挤拟扩摆扰拢拦携摄敌数敛毙断旧书昼历晓晒会术条来杨构枪乐桩桥机横档检欢权欧叹欢岁历归残壳毁气没冲况决泪净凉减凑汤湾湿满滚滞渐渔泼洁潜润溃浇泽浊浓济涛涝渊";
     let mut trad = 0usize;
     let mut simp = 0usize;
     for c in text.chars() {
@@ -332,7 +327,7 @@ fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
             .map(|(i, paras)| {
                 let text: String = paras.concat();
                 let script = detect_script(&text).to_string();
-                let char_count = paras.iter().map(|p| p.chars().count()).sum();
+                let char_count = crate::download::paragraphs_char_count(&paras);
                 total += char_count;
                 let label = if script.is_empty() {
                     format!("第{}页", i + 1)
@@ -359,12 +354,11 @@ fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
         let paras = pages.into_iter().next().unwrap_or_default();
         let text: String = paras.concat();
         let script = detect_script(&text).to_string();
-        let char_count = paras.iter().map(|p| p.chars().count()).sum();
+        let char_count = crate::download::paragraphs_char_count(&paras);
         (paras, char_count, script)
     };
     PreviewRow {
         url: format!("https://www.pixiv.net/novel/show.php?id={}", novel.id),
-        ok: true,
         title: novel.title.clone(),
         author: novel.user_name.clone(),
         char_count,
@@ -374,17 +368,14 @@ fn novel_row(novel: &NovelData, page_hint: Option<usize>) -> PreviewRow {
             crate::download::snippet(&paragraphs)
         },
         paragraphs,
-        cached: false,
-        error: String::new(),
         script,
-        checked: true,
         pixiv: Some(PixivItem {
             novel_id: novel.id.clone(),
             page: if multi { None } else { Some(0) },
         }),
         page_count: if multi { page_rows.len() } else { 1 },
-        cool18: None,
         pages: page_rows,
+        ..Default::default()
     }
 }
 
@@ -456,20 +447,10 @@ async fn resolve_series(
         .into_iter()
         .map(|(cid, title)| PreviewRow {
             url: format!("https://www.pixiv.net/novel/show.php?id={cid}"),
-            ok: true,
             title,
             author: author.clone(),
-            char_count: 0,
-            snippet: String::new(),
-            paragraphs: Vec::new(),
-            cached: false,
-            error: String::new(),
-            script: String::new(),
-            checked: true,
             pixiv: Some(PixivItem { novel_id: cid, page: None }),
-            pages: Vec::new(),
-            page_count: 0,
-            cool18: None,
+            ..Default::default()
         })
         .collect();
     Ok(vec![PreviewGroup { name, rows }])
@@ -492,7 +473,8 @@ async fn resolve_user(
             "作者页没有小说（或 Cookie 已过期 / R-18 显示未开）"
         ));
     }
-    if novel_ids.len() > PREVIEW_ROW_LIMIT {
+    let truncated = novel_ids.len() > PREVIEW_ROW_LIMIT;
+    if truncated {
         novel_ids.truncate(PREVIEW_ROW_LIMIT);
     }
     // Batch metadata: title / series grouping / order / text count.
@@ -509,6 +491,12 @@ async fn resolve_user(
             metas.extend(obj.values().cloned());
         }
     }
+    if metas.is_empty() {
+        return Err(anyhow!(
+            "作者页作品列表为空：Cookie 已过期或 R-18 显示未开，请在下载页更新 Pixiv Cookie"
+        ));
+    }
+    let missing = novel_ids.len().saturating_sub(metas.len());
     let author = metas
         .first()
         .and_then(|m| m.get("userName"))
@@ -533,7 +521,8 @@ async fn resolve_user(
         (
             m.get("seriesId").and_then(|s| s.as_str()).unwrap_or("").to_string(),
             m.get("seriesContentOrder").and_then(|o| o.as_u64()).unwrap_or(0),
-            m.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string(),
+            // Numeric id order: lexicographic puts "999" after "1000".
+            m.get("id").and_then(|i| i.as_str()).and_then(|i| i.parse::<u64>().ok()).unwrap_or(0),
         )
     });
     for m in sorted {
@@ -541,20 +530,12 @@ async fn resolve_user(
         let title = m.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string();
         let row = PreviewRow {
             url: format!("https://www.pixiv.net/novel/show.php?id={nid}"),
-            ok: true,
             title: title.clone(),
             author: author.clone(),
             char_count: m.get("textCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
-            snippet: String::new(),
-            paragraphs: Vec::new(),
-            cached: false,
-            error: String::new(),
-            script: String::new(),
-            checked: true,
             pixiv: Some(PixivItem { novel_id: nid, page: None }),
-            pages: Vec::new(),
             page_count: m.get("pageCount").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
-            cool18: None,
+            ..Default::default()
         };
         match m.get("seriesId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
             Some(sid) => {
@@ -579,8 +560,27 @@ async fn resolve_user(
             groups.push(g);
         }
     }
-    groups.extend(series_groups.into_values());
+    // Series not in the author-page order list: deterministic order
+    // by numeric series id instead of HashMap iteration order.
+    let mut rest: Vec<(String, PreviewGroup)> = series_groups.into_iter().collect();
+    rest.sort_by_key(|(sid, _)| sid.parse::<u64>().unwrap_or(0));
+    groups.extend(rest.into_iter().map(|(_, g)| g));
     groups.extend(standalone);
+    if truncated || missing > 0 {
+        let mut notes = Vec::new();
+        if truncated {
+            notes.push(format!("作者作品超过 {PREVIEW_ROW_LIMIT} 篇，仅预览前 {PREVIEW_ROW_LIMIT} 篇"));
+        }
+        if missing > 0 {
+            notes.push(format!("有 {missing} 篇作品信息没取到（可能被限制显示）"));
+        }
+        if let Some(first) = groups.first_mut() {
+            first.rows.push(PreviewRow::failed(
+                &format!("https://www.pixiv.net/users/{uid}/novels"),
+                notes.join("；"),
+            ));
+        }
+    }
     Ok(groups)
 }
 
@@ -591,6 +591,25 @@ pub async fn fetch_one_row(
     novel_id: &str,
 ) -> Result<PreviewRow> {
     let novel = fetch_novel(engine, cookie, novel_id).await?;
+    // Populate the download extraction cache (per page + whole), so
+    // downloading a chapter the user just previewed does not fetch
+    // it again through the throttle.
+    let pages = content_pages(&novel);
+    for (i, paras) in pages.iter().enumerate() {
+        if !paras.is_empty() {
+            crate::download::cache_put(
+                crate::download::pixiv_cache_key(cookie, novel_id, Some(i)),
+                &ExtractedPage::new(novel.title.clone(), paras.clone()),
+            );
+        }
+    }
+    let all: Vec<String> = pages.into_iter().flatten().collect();
+    if !all.is_empty() {
+        crate::download::cache_put(
+            crate::download::pixiv_cache_key(cookie, novel_id, None),
+            &ExtractedPage::new(novel.title.clone(), all),
+        );
+    }
     Ok(novel_row(&novel, None))
 }
 
@@ -612,8 +631,7 @@ pub async fn fetch_item(
     if paragraphs.is_empty() {
         return Err(anyhow!("Pixiv 章节正文为空"));
     }
-    let char_count = paragraphs.iter().map(|p| p.chars().count()).sum();
-    Ok(ExtractedPage { title: novel.title, paragraphs, char_count })
+    Ok(ExtractedPage::new(novel.title, paragraphs))
 }
 
 #[cfg(test)]
@@ -651,5 +669,7 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0], vec!["她說：「好。」漢字", "第一頁完。"]);
         assert_eq!(detect_script(&pages[1].concat()), "简体");
+        // 德 is identical in both scripts and must not count as traditional.
+        assert_eq!(detect_script(&"德".repeat(20)), "");
     }
 }

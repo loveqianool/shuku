@@ -1,37 +1,82 @@
 import { createSignal, For, Show, onCleanup, type Component } from "solid-js";
-import { api, type SearchHit, type SearchScope, type Suggestion } from "../lib/api";
+import { api, type SearchScope, type Suggestion } from "../lib/api";
+import { createPagedList, createSeq } from "../lib/common";
+
+// snippet 安全渲染：后端把正文转义后用 <em> 包高亮词。前端不直接
+// innerHTML，只认 <em>…</em>，其余一律当文本（实体先解码再以文本节点
+// 渲染，解码出的 < 也只是文字）。后端哪天漏转义，这里也不会执行。
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/g, "&");
+}
+
+function Snippet(props: { html: string }) {
+  const parts = () => {
+    const out: { text: string; em: boolean }[] = [];
+    const re = /<em>([\s\S]*?)<\/em>/g;
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(props.html)) !== null) {
+      if (m.index > last) out.push({ text: decodeEntities(props.html.slice(last, m.index)), em: false });
+      out.push({ text: decodeEntities(m[1]), em: true });
+      last = m.index + m[0].length;
+    }
+    if (last < props.html.length) out.push({ text: decodeEntities(props.html.slice(last)), em: false });
+    return out;
+  };
+  return (
+    <p>
+      <For each={parts()}>{(p) => (p.em ? <em>{p.text}</em> : <>{p.text}</>)}</For>
+    </p>
+  );
+}
 
 const SearchPage: Component = () => {
   const [q, setQ] = createSignal("");
   const [scope, setScope] = createSignal<SearchScope>("all");
-  const [hits, setHits] = createSignal<SearchHit[]>([]);
-  const [total, setTotal] = createSignal(0);
-  const [page, setPage] = createSignal(1);
-  const [loading, setLoading] = createSignal(false);
-  const [loadingMore, setLoadingMore] = createSignal(false);
-  const [error, setError] = createSignal("");
   const [searched, setSearched] = createSignal(false);
   const [suggestions, setSuggestions] = createSignal<Suggestion[]>([]);
   const [showSuggest, setShowSuggest] = createSignal(false);
   let suggestTimer: ReturnType<typeof setTimeout> | undefined;
-  // 联想序号守卫：防抖后先发的请求可能后到，旧结果不覆盖新输入的。
-  let suggestSeq = 0;
-  onCleanup(() => clearTimeout(suggestTimer));
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
+  // 联想序号守卫：防抖后先发的请求可能后到，旧结果不覆盖新输入的；
+  // 清空输入/点选/开始搜索/失焦时 invalidate，在途联想回来也不再冒出。
+  const suggestSeq = createSeq();
+  onCleanup(() => {
+    clearTimeout(suggestTimer);
+    clearTimeout(blurTimer);
+  });
+
+  const invalidateSuggest = () => {
+    suggestSeq.invalidate();
+    clearTimeout(suggestTimer);
+  };
+
+  // 已提交的搜索条件：加载更多按它翻页，不受之后改输入框/范围影响。
+  let submitted = { q: "", scope: "all" as SearchScope };
+  const paged = createPagedList((page) => api.search(submitted.q, submitted.scope, page, 20));
+  const { items: hits, total, loading, loadingMore, error } = paged;
 
   const onInput = (v: string) => {
     setQ(v);
-    clearTimeout(suggestTimer);
+    invalidateSuggest();
     if (!v.trim()) {
       setSuggestions([]);
+      setShowSuggest(false);
       return;
     }
     // 防抖 200ms：书名/作者联想（也覆盖拼音，如 xiuxian）。
     suggestTimer = setTimeout(() => {
-      const seq = ++suggestSeq;
+      const seq = suggestSeq.next();
       const query = v.trim();
       api.suggest(query)
         .then((r) => {
-          if (seq !== suggestSeq) return;
+          if (!suggestSeq.isCurrent(seq)) return;
           setSuggestions(r.items);
           setShowSuggest(true);
         })
@@ -40,45 +85,26 @@ const SearchPage: Component = () => {
   };
 
   const pickSuggestion = (s: Suggestion) => {
+    invalidateSuggest();
     setSuggestions([]);
     setShowSuggest(false);
     location.hash = `#/read/${encodeURIComponent(s.id)}`;
   };
 
-  const run = async () => {
+  const run = () => {
     if (!q().trim()) return;
-    setLoading(true);
-    setError("");
-    setSearched(true);
+    invalidateSuggest();
     setShowSuggest(false);
+    setSearched(true);
+    submitted = { q: q().trim(), scope: scope() };
     // 先清旧结果：新搜索加载中旧命中还挂着，会误以为是这次的结果。
-    setHits([]);
-    setTotal(0);
-    setPage(1);
-    try {
-      const res = await api.search(q().trim(), scope(), 1, 20);
-      setHits(res.items);
-      setTotal(res.total);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
+    void paged.loadFirst(true);
   };
 
-  // 加载更多：下一页追加到结果列表。
-  const loadMore = async () => {
-    if (loading() || loadingMore() || hits().length >= total()) return;
-    setLoadingMore(true);
-    try {
-      const res = await api.search(q().trim(), scope(), page() + 1, 20);
-      setHits([...hits(), ...res.items]);
-      setPage(page() + 1);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingMore(false);
-    }
+  const onScopeChange = (v: SearchScope) => {
+    setScope(v);
+    // 已搜过时换范围直接按新范围重搜，不留旧范围的结果冒充。
+    if (searched() && q().trim()) run();
   };
 
   return (
@@ -92,9 +118,23 @@ const SearchPage: Component = () => {
             placeholder="输入关键词，回车检索"
             value={q()}
             onInput={(e) => onInput(e.currentTarget.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") run(); if (e.key === "Escape") setShowSuggest(false); }}
-            onFocus={() => { if (suggestions().length > 0) setShowSuggest(true); }}
-            onBlur={() => setTimeout(() => setShowSuggest(false), 150)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") run();
+              if (e.key === "Escape") {
+                invalidateSuggest();
+                setShowSuggest(false);
+              }
+            }}
+            onFocus={() => {
+              // 快速失焦又聚焦时，旧的延迟隐藏不能把下拉关掉。
+              clearTimeout(blurTimer);
+              if (suggestions().length > 0) setShowSuggest(true);
+            }}
+            onBlur={() => {
+              invalidateSuggest();
+              clearTimeout(blurTimer);
+              blurTimer = setTimeout(() => setShowSuggest(false), 150);
+            }}
           />
           <Show when={showSuggest() && suggestions().length > 0}>
             <div class="card" style={{ position: "absolute", top: "100%", left: 0, right: 0, "z-index": 10 }}>
@@ -111,7 +151,7 @@ const SearchPage: Component = () => {
             </div>
           </Show>
         </div>
-        <select value={scope()} onChange={(e) => setScope(e.currentTarget.value as SearchScope)}>
+        <select value={scope()} onChange={(e) => onScopeChange(e.currentTarget.value as SearchScope)}>
           <option value="all">全部</option>
           <option value="local">本地书</option>
           <option value="cached">已缓存网络书</option>
@@ -127,14 +167,13 @@ const SearchPage: Component = () => {
             <div class="card" onClick={() => (location.hash = `#/read/${encodeURIComponent(h.book_id)}/${h.chapter_idx}`)} style={{ cursor: "pointer" }}>
               <h3>{h.book_title} <span class="muted">/ {h.chapter_title}</span></h3>
               <p class="muted">{h.author ?? ""} · 第 {h.chapter_idx + 1} 章{(h.match_count ?? 0) > 0 ? <> · {h.match_count} 处</> : null} · score {h.score?.toFixed(2) ?? "-"}</p>
-              {/* snippet 来自后端 tantivy 高亮（<em>），直接渲染 */}
-              <p innerHTML={h.snippet} />
+              <Snippet html={h.snippet} />
             </div>
           )}
         </For>
-        <Show when={hits().length === 0}><p class="muted">没有命中，换个关键词试试。</p></Show>
-        <Show when={hits().length > 0 && hits().length < total()}>
-          <button onClick={loadMore} disabled={loadingMore()}>
+        <Show when={hits().length === 0 && !error()}><p class="muted">没有命中，换个关键词试试。</p></Show>
+        <Show when={paged.hasMore()}>
+          <button onClick={() => void paged.loadMore()} disabled={loadingMore()}>
             {loadingMore() ? "加载中…" : `加载更多（还剩 ${total() - hits().length} 个）`}
           </button>
         </Show>

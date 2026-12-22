@@ -384,7 +384,7 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     // bodies use for their piece headings; the 目录 listing at the head of
     // the same file uses the bare "第01篇" form instead.
     Regex::new(
-                r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]]|【[^\n】]{1,40}】[（(]\d+(?:[-~—]\d+)?[）)]|0\d{2,3}(?:[^\d\s]|\s|$))",
+                r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|(?:序[章言]?|楔子|引子|前言|后记|尾声)(?:$|[\s：:、（(\[【])|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]]|【[^\n】]{1,40}】[（(]\d+(?:[-~—]\d+)?[）)]|0\d{2,3}(?:[^\d\s]|\s|$))",
     )
     .unwrap()
 });
@@ -439,11 +439,11 @@ fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize, bool)> {
         let mut end = from;
         let mut count = 0;
         while let Some(j) = next_nonblank(end) {
-            if !CHAPTER_RE.is_match(lines[j]) {
+            if heading_title(lines[j]).is_none() {
                 break;
             }
             match next_nonblank(j + 1) {
-                Some(k) if CHAPTER_RE.is_match(lines[k]) => {
+                Some(k) if heading_title(lines[k]).is_some() => {
                     end = j + 1;
                     count += 1;
                 }
@@ -464,7 +464,7 @@ fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize, bool)> {
         return Some((m, end, count > 0));
     }
     // Case B: the file opens with a dense run of headings.
-    let first = (0..limit).find(|&i| CHAPTER_RE.is_match(lines[i]))?;
+    let first = (0..limit).find(|&i| heading_title(lines[i]).is_some())?;
     if first > 10 {
         return None;
     }
@@ -490,7 +490,13 @@ fn heading_title(line: &str) -> Option<String> {
     let heading = m.as_str().trim();
     let numeric = heading.starts_with('0')
         && heading.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
-    if numeric && line.trim().chars().count() >= 60 {
+    // Marker-only headings (001…, 番外…, Chapter N) on a long line are
+    // prose that happens to start with the marker, not a heading.
+    let marker_only = numeric
+        || heading.starts_with("番外")
+        || heading.starts_with("Chapter")
+        || heading.starts_with("CHAPTER");
+    if marker_only && line.trim().chars().count() >= 60 {
         return None;
     }
     let title = if line.trim().chars().count() < 60 {
@@ -503,6 +509,60 @@ fn heading_title(line: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Comparison key for heading lines: trimmed, with a trailing
+/// "作者：…" dropped (listing entries often omit the author suffix
+/// the real chapter heading carries).
+fn heading_key(line: &str) -> &str {
+    let t = line.trim();
+    match t.find("作者") {
+        Some(pos) if pos > 0 => t[..pos].trim_end(),
+        _ => t,
+    }
+}
+
+/// Chapter number in a heading line: last digit run, or the Chinese
+/// numeral in 第X章 form. None when there is no number.
+fn heading_number(line: &str) -> Option<i64> {
+    let key = heading_key(line);
+    let mut last: Option<i64> = None;
+    let mut cur: Option<i64> = None;
+    for c in key.chars() {
+        if let Some(d) = c.to_digit(10) {
+            cur = Some(cur.unwrap_or(0) * 10 + d as i64);
+        } else if cur.is_some() {
+            last = cur.take();
+        }
+    }
+    if cur.is_some() {
+        last = cur;
+    }
+    if last.is_some() {
+        return last;
+    }
+    let cn = |c: char| "一二三四五六七八九".chars().position(|x| x == c).map(|i| i as i64 + 1);
+    let mut chars = key.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '第' {
+            let mut n: Option<i64> = None;
+            while let Some(&d) = chars.peek() {
+                if let Some(v) = cn(d) {
+                    n = Some(n.unwrap_or(0) * 10 + v);
+                    chars.next();
+                } else if d == '十' {
+                    n = Some(n.unwrap_or(1) * 10);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if n.is_some() {
+                return n;
+            }
+        }
+    }
+    None
 }
 
 fn is_numeric_or_bracket(title: &str) -> bool {
@@ -546,23 +606,63 @@ pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
             // chapter instead of spawning empty chapters.
             if cur_title.is_some() {
                 let mut run_end = idx;
-                let mut run = 0;
+                let mut run_heads: Vec<usize> = Vec::new();
                 while run_end < lines.len() {
                     if lines[run_end].trim().is_empty() {
                         run_end += 1;
                     } else if heading_title(lines[run_end]).is_some() {
-                        run += 1;
+                        run_heads.push(run_end);
                         run_end += 1;
                     } else {
                         break;
                     }
                 }
-                if run >= 4 {
-                    for l in &lines[idx..run_end] {
-                        cur_lines.push(l);
+                if run_heads.len() >= 4 {
+                    // A long run is an index listing, full stop. A short
+                    // run may end in a genuine chapter (3 listing lines
+                    // + 第一章): only demote the prefix whose headings
+                    // repeat later in the book (listing entries do;
+                    // the real chapter heading is unique).
+                    // A short run whose numbers march in one direction
+                    // (（14）（13）（12）（11）) is a listing even when the
+                    // listed chapters never reappear in the file.
+                    let nums: Vec<Option<i64>> =
+                        run_heads.iter().map(|&h| heading_number(lines[h])).collect();
+                    let monotonic = nums.iter().all(|n| n.is_some())
+                        && (nums.windows(2).all(|w| w[0] < w[1])
+                            || nums.windows(2).all(|w| w[0] > w[1]));
+                    let demote_end = if run_heads.len() >= 6 || monotonic {
+                        run_end
+                    } else if heading_key(lines[run_heads[0]])
+                        == heading_key(lines[*run_heads.last().unwrap()])
+                    {
+                        // Listing whose last line is the genuine first
+                        // chapter repeating the listing's first entry:
+                        // demote the listing, keep the chapter.
+                        *run_heads.last().unwrap()
+                    } else {
+                        let mut end = idx;
+                        for &h in &run_heads {
+                            let key = heading_key(lines[h]);
+                            let repeats = lines
+                                .iter()
+                                .filter(|l| heading_title(l).is_some() && heading_key(l) == key)
+                                .count()
+                                >= 2;
+                            if !repeats {
+                                break;
+                            }
+                            end = h + 1;
+                        }
+                        end
+                    };
+                    if demote_end > idx {
+                        for l in &lines[idx..demote_end] {
+                            cur_lines.push(l);
+                        }
+                        idx = demote_end;
+                        continue;
                     }
-                    idx = run_end;
-                    continue;
                 }
             }
             idx += 1;
@@ -639,6 +739,12 @@ fn html_to_text_with_images(html: &str, base_dir: &Path) -> String {
     let mut out = String::new();
     for node in frag.tree.root().descendants() {
         let v = node.value();
+        // Text inside <style>/<script>/<head> is not story content.
+        if node.ancestors().any(|a| {
+            a.value().as_element().is_some_and(|el| matches!(el.name(), "style" | "script" | "head"))
+        }) {
+            continue;
+        }
         if let Some(text) = v.as_text() {
             out.push_str(text);
             out.push('\n');
@@ -669,8 +775,21 @@ pub fn parse_epub_file(path: &Path) -> Result<ParsedBook> {
     });
     let author = doc.mdata("creator").map(|m| m.value.clone()).unwrap_or_default();
     let n = doc.get_num_chapters();
-    // Prefer NCX toc labels when they line up with spine order.
-    let toc_labels: Vec<String> = doc.toc.iter().map(|p| p.label.clone()).collect();
+    // NCX toc labels keyed by content path (flattened): toc order and
+    // spine order diverge whenever the toc nests or skips pages, so
+    // positional alignment mislabels every chapter after the gap.
+    fn flatten_toc(points: &[epub::doc::NavPoint], out: &mut Vec<(std::path::PathBuf, String)>) {
+        for p in points {
+            let content = p.content.to_string_lossy();
+            let content = content.split('#').next().unwrap_or("");
+            if !content.is_empty() && !p.label.trim().is_empty() {
+                out.push((std::path::PathBuf::from(content), p.label.clone()));
+            }
+            flatten_toc(&p.children, out);
+        }
+    }
+    let mut toc_labels: Vec<(std::path::PathBuf, String)> = Vec::new();
+    flatten_toc(&doc.toc, &mut toc_labels);
     let mut chapters = Vec::with_capacity(n);
     for i in 0..n {
         if !doc.set_current_chapter(i) {
@@ -682,7 +801,12 @@ pub fn parse_epub_file(path: &Path) -> Result<ParsedBook> {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_default();
         let text = html_to_text_with_images(&raw, &base_dir);
-        let label = toc_labels.get(i).cloned().filter(|s| !s.trim().is_empty());
+        let spine_path = doc.get_current_path().unwrap_or_default();
+        let label = toc_labels
+            .iter()
+            .find(|(content, _)| spine_path.ends_with(content) || content.ends_with(&spine_path))
+            .map(|(_, label)| label.clone())
+            .filter(|s| !s.trim().is_empty());
         let title = label.unwrap_or_else(|| format!("第{}章", i + 1));
         chapters.push(Chapter { title, text });
     }
@@ -931,6 +1055,27 @@ mod tests {
         let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, vec!["001假装废物丈夫", "002 调教"]);
         assert!(chs[0].text.contains("001\n正文"));
+    }
+
+    #[test]
+    fn bare_word_headings_need_boundary() {
+        // Prose starting with 序/前言/后记 is not a heading; the bare
+        // words alone (or with a colon/space) are.
+        let chs = split_txt_chapters("序幕拉开，他走进大厅。\n正文。\n前言不搭后语地说了半天。\n后记里写道，他后来去了远方。\n");
+        assert_eq!(chs.len(), 1, "titles: {:?}", chs.iter().map(|c| &c.title).collect::<Vec<_>>());
+        let chs = split_txt_chapters("序章\n正文一。\n后记：完结感言\n正文二。\n");
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["序章", "后记：完结感言"]);
+    }
+
+    #[test]
+    fn short_index_cluster_keeps_unique_last_heading() {
+        // 3 listing lines (repeated later) + a genuine 第一章: the
+        // listing demotes into the current chapter, 第一章 survives.
+        let text = "第零章 前情\n正文零。\n第一章 开始\n第二章 继续\n第三章 深入\n第一章 开始\n正文一。\n第二章 继续\n正文二。\n第三章 深入\n正文三。\n";
+        let chs = split_txt_chapters(text);
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["第零章 前情", "第一章 开始", "第二章 继续", "第三章 深入"]);
     }
 
     #[test]

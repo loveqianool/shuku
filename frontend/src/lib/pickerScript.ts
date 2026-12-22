@@ -25,15 +25,18 @@ export const PICKER_SCRIPT = `(function(){
     if (!el.className || typeof el.className !== 'string') return [];
     return el.className.trim().split(/\\s+/).filter(function(c){ return c && c.indexOf('shuku-pick') !== 0; });
   }
+  function escIdent(id){ return (window.CSS && CSS.escape) ? CSS.escape(id) : id.replace(/([^a-zA-Z0-9_-])/g, '\\\\$1'); }
   function seg(el){
     var s = el.tagName.toLowerCase();
-    var cls = clsOf(el);
-    if (cls.length) s += '.' + cls.join('.');
+    // 类名必须 CSS.escape：原子化类名（w-1/2、md:flex、bg-[...]）原样
+    // 拼进去是非法选择器，qsa 恒空、后端也解析不了。含 @ 的类名直接
+    // 丢弃：后端规则解析按第一个 @ 切 @attr，转义后的 \\@ 也会被误切。
+    var cls = clsOf(el).filter(function(c){ return c.indexOf('@') < 0; });
+    if (cls.length) s += '.' + cls.map(escIdent).join('.');
     return s;
   }
-  function escId(id){ return (window.CSS && CSS.escape) ? CSS.escape(id) : id.replace(/([^a-zA-Z0-9_-])/g, '\\\\$1'); }
   function cssSelector(el){
-    if (el.id && qsaCount('#' + escId(el.id)) === 1) return '#' + escId(el.id);
+    if (el.id && qsaCount('#' + escIdent(el.id)) === 1) return '#' + escIdent(el.id);
     var parts = [];
     var cur = el;
     while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
@@ -49,7 +52,10 @@ export const PICKER_SCRIPT = `(function(){
           if (kids[i].tagName === cur.tagName) { same++; if (kids[i] === cur) idx = same; }
         }
         if (same > 1) {
-          parts[0] = s + ':nth-child(' + idx + ')';
+          // idx 是同 tag 兄弟里的序号，必须用 nth-of-type；nth-child
+          // 数全部兄弟，混排时静默选错元素（且 qsaCount 可能恰为 1，
+          // 错的选择器被当唯一命中直接返回）。
+          parts[0] = s + ':nth-of-type(' + idx + ')';
           cand = parts.join(' > ');
           if (qsaCount(cand) === 1) return cand;
           parts[0] = s;
@@ -92,6 +98,8 @@ export const PICKER_SCRIPT = `(function(){
     var cur = to;
     while (cur && cur !== from) { parts.unshift(seg(cur)); cur = cur.parentElement; }
     if (!cur) return cssSelector(to);
+    // to 就是列表条目本身：返回空串，拼上 @text/@href 即后端支持的
+    // 「对条目自身取值」写法。
     return parts.join(' > ');
   }
   function relXpath(from, to){
@@ -104,12 +112,22 @@ export const PICKER_SCRIPT = `(function(){
       cur = cur.parentElement;
     }
     if (!cur) return xpathFor(to);
+    if (!parts.length) return '.';
     return './/' + parts.join('/');
   }
   function suffixOf(field){
     if (field === 'name' || field === 'author' || field === 'chapterName' || field === 'intro') return '@text';
     if (field === 'bookUrl' || field === 'chapterUrl' || field === 'nextTocUrl' || field === 'nextContentUrl') return '@href';
+    // 封面取 img 的 src：不加后缀后端按文本提取，img 文本为空，封面恒空。
+    if (field === 'coverUrl') return '@src';
     return '';
+  }
+  // 后缀拼法分格式：CSS 规则是 sel@attr；XPath 后端不剥 @attr 后缀，
+  // 必须写成路径步 /@href、/text()（.//a[1]@href 是非法 XPath）。
+  function withSuffix(base, suf){
+    if (!suf) return base;
+    if (FORMAT === 'xpath') return base + (suf === '@text' ? '/text()' : '/' + suf);
+    return base + suf;
   }
   function textOf(el){ return (el.textContent || '').trim().replace(/\\s+/g, ' '); }
   function hrefOf(el){
@@ -139,42 +157,52 @@ export const PICKER_SCRIPT = `(function(){
       post({ kind:'pick', mode:mode, field:field, rule:rule, count:ls.count, value:textOf(t).slice(0,80) });
       return;
     }
+    // 列表上下文认被点元素所在的那个条目，不能只认第一个：点第 2 条
+    // 的字段时 scope=all[0] 不含它，会生成绝对路径，套到每条上都取
+    // 同一个值。
     var scope = null;
     if (listCtx) {
       var all = FORMAT === 'xpath' ? xpathNodes(listCtx.xpath, document) : qsa(listCtx.css, document);
-      if (all.length) scope = all[0];
+      for (var j=0;j<all.length;j++) { if (all[j].contains(t)) { scope = all[j]; break; } }
     }
-    var inside = !!(scope && scope.contains(t));
     var suf = suffixOf(field);
-    var base, value;
+    var target = t, value;
     if (suf === '@href') {
       var link = t.tagName === 'A' ? t : (t.closest ? t.closest('a') : null);
-      var target = link || t;
-      base = inside ? relSelector(scope, target) : cssSelector(target);
-      if (FORMAT === 'xpath') base = inside ? relXpath(scope, target) : xpathFor(target);
+      target = link || t;
       value = hrefOf(target);
+    } else if (field === 'coverUrl') {
+      target = t.tagName === 'IMG' ? t : ((t.querySelector ? t.querySelector('img') : null) || t);
+      value = target.getAttribute('src') || target.getAttribute('data-src') || '';
+      // 懒加载图 src 为空、真地址在 data-src：规则也改取 data-src。
+      if (!target.getAttribute('src') && target.getAttribute('data-src')) suf = '@data-src';
     } else if (field === 'content') {
-      base = inside ? relSelector(scope, t) : cssSelector(t);
-      if (FORMAT === 'xpath') base = inside ? relXpath(scope, t) : xpathFor(t);
       value = textOf(t).slice(0, 120);
     } else {
-      base = inside ? relSelector(scope, t) : cssSelector(t);
-      if (FORMAT === 'xpath') base = inside ? relXpath(scope, t) : xpathFor(t);
       value = textOf(t).slice(0, 80);
     }
+    // target 可能在条目外（如包住整个条目的 a）：此时相对路径不成立，
+    // 退回绝对选择器。
+    var inside = !!(scope && scope.contains(target));
+    var base = inside ? relSelector(scope, target) : cssSelector(target);
+    if (FORMAT === 'xpath') base = inside ? relXpath(scope, target) : xpathFor(target);
     mark(t, 'shuku-pick-sel');
-    post({ kind:'pick', mode:mode, field:field, rule: base + suf, value:value, scoped: inside });
+    post({ kind:'pick', mode:mode, field:field, rule: withSuffix(base, suf), value:value, scoped: inside });
   }, true);
   function evalRule(rule, ctx){
     if (!rule) return [];
     var isXpath = rule.indexOf('@xpath:') === 0 || rule.charAt(0) === '/' || rule.indexOf('./') === 0;
     if (isXpath) {
       var expr = rule.replace(/^@xpath:/, '');
+      // 旧版拾取生成的 .//a[1]@href 式后缀不是合法 XPath，预览时
+      // 归一成 /@href、/text() 再求值（新生成的已是路径步写法）。
+      expr = expr.replace(/([^/])@(text|href|src|data-src)$/, function(m, p1, a){ return p1 + (a === 'text' ? '/text()' : '/@' + a); });
       return xpathNodes(expr, ctx);
     }
     var at = rule.lastIndexOf('@');
-    var sel = at > 0 ? rule.slice(0, at) : rule;
-    var attr = at > 0 ? rule.slice(at + 1) : null;
+    // at===0 是 @text/@href 自引用（对条目本身取值），sel 为空。
+    var sel = at >= 0 ? rule.slice(0, at) : rule;
+    var attr = at >= 0 ? rule.slice(at + 1) : null;
     var parts = sel.split('&&').map(function(s){ return s.trim(); }).filter(Boolean);
     var cur = [ctx];
     parts.forEach(function(p){
@@ -186,7 +214,7 @@ export const PICKER_SCRIPT = `(function(){
     return cur.map(function(n){
       if (attr === 'text') return { _text: textOf(n) };
       if (attr === 'html') return { _text: n.innerHTML };
-      return { _text: n.getAttribute(attr) || '' };
+      return { _text: (n.getAttribute ? n.getAttribute(attr) : '') || '' };
     });
   }
   function fieldVal(item, rule){

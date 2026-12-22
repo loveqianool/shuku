@@ -66,7 +66,7 @@ impl ChapterCache {
     /// Return the cached chapter texts for `book_id` if the entry exists
     /// and was parsed from a file with this mtime.
     pub fn get(&self, book_id: &str, mtime: i64) -> Option<Arc<Vec<String>>> {
-        let mut inner = self.inner.lock().ok()?;
+        let mut inner = crate::lock_or_poisoned(&self.inner);
         // Clone the Arc (cheap) so the map borrow ends before mutating.
         let (stored_mtime, chapters) = match inner.map.get(book_id) {
             Some((m, c)) => (*m, c.clone()),
@@ -85,7 +85,7 @@ impl ChapterCache {
     }
 
     pub fn put(&self, book_id: String, mtime: i64, chapters: Arc<Vec<String>>) {
-        let Ok(mut inner) = self.inner.lock() else { return };
+        let mut inner = crate::lock_or_poisoned(&self.inner);
         if inner.map.contains_key(&book_id) {
             inner.order.retain(|k| k != &book_id);
         }
@@ -114,6 +114,10 @@ impl ApiError {
 
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::BAD_REQUEST, error: anyhow!(msg.into()) }
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self { status: StatusCode::CONFLICT, error: anyhow!(msg.into()) }
     }
 }
 
@@ -274,7 +278,7 @@ async fn list_books(State(s): State<AppState>, Query(q): Query<BookListQuery>) -
         Some(query) => {
             let query = query.to_string();
             let search = s.search.clone();
-            let ids = tokio::task::spawn_blocking(move || search.search_book_ids(&query, 1000))
+            let ids = tokio::task::spawn_blocking(move || search.search_book_ids(&query, 10000))
                 .await??;
             s.db
                 .list_books_by_ids(ids, q.author, q.tag, sort, page, page_size)
@@ -452,6 +456,9 @@ async fn list_chapters(State(s): State<AppState>, Path(id): Path<String>, Query(
 
 async fn get_chapter(State(s): State<AppState>, Path((id, idx)): Path<(String, i64)>) -> ApiResult<Json<Value>> {
     let book: BookRow = s.db.get_book(&id).await?.ok_or_else(|| ApiError::not_found(format!("book not found: {id}")))?;
+    if idx < 0 || (book.chapter_count > 0 && idx >= book.chapter_count) {
+        return Err(ApiError::not_found(format!("chapter {idx} out of range")));
+    }
     let title = s.db.get_chapter_title(&id, idx).await?.unwrap_or_default();
     let img_base = format!("/api/books/{id}/images/");
     // Raw chapter text first; the regex typesetting below is CPU-heavy and
@@ -502,7 +509,7 @@ async fn get_chapter(State(s): State<AppState>, Path((id, idx)): Path<(String, i
                 texts
             }
         };
-        let ch_text = texts.get(idx_usize).ok_or_else(|| anyhow!("chapter {idx} out of range"))?;
+        let ch_text = texts.get(idx_usize).ok_or_else(|| ApiError::not_found(format!("chapter {idx} out of range")))?;
         (ch_text.clone(), reflow)
     };
     let paras: Vec<crate::source::Paragraph> =
@@ -774,8 +781,16 @@ async fn trigger_health_check(State(s): State<AppState>, Path(id): Path<String>)
     Ok(Json(json!({ "id": task_id, "status": "pending" })))
 }
 
+/// validate_source runs QuickJS compiles: never on the async runtime.
+async fn validate_source_blocking(raw: Value) -> ApiResult<Value> {
+    tokio::task::spawn_blocking(move || crate::source::validate_source(&raw).map(|_| raw))
+        .await
+        .map_err(|e| anyhow!("validate task: {e}"))?
+        .map_err(|e| ApiError::bad_request(format!("invalid source: {e}")))
+}
+
 async fn create_source(State(s): State<AppState>, Json(raw): Json<Value>) -> ApiResult<Json<Value>> {
-    crate::source::validate_source(&raw).map_err(|e| ApiError::bad_request(format!("invalid source: {e}")))?;
+    let raw = validate_source_blocking(raw).await?;
     let id = s.db.upsert_source(&raw).await?;
     Ok(Json(json!({ "id": id })))
 }
@@ -797,8 +812,7 @@ async fn get_source(State(s): State<AppState>, Path(id): Path<String>) -> ApiRes
 }
 
 async fn update_source(State(s): State<AppState>, Path(id): Path<String>, Json(raw): Json<Value>) -> ApiResult<Json<Value>> {
-    crate::source::validate_source(&raw).map_err(|e| ApiError::bad_request(format!("invalid source: {e}")))?;
-    let mut raw = raw;
+    let mut raw = validate_source_blocking(raw).await?;
     // The path id and the body's bookSourceUrl must agree: silently
     // upserting under the body's id would update a *different* source
     // than the URL names (or create a new one under an unrelated id).
@@ -829,15 +843,22 @@ pub struct ImportReq {
 }
 
 async fn import_sources(State(s): State<AppState>, Json(req): Json<ImportReq>) -> ApiResult<Json<Value>> {
+    // Validate the whole batch in one blocking task (importing a
+    // hundred sources used to run a hundred QuickJS compiles inline
+    // on the event loop), then upsert in order.
+    let sources = req.sources.clone();
+    let verdicts: Vec<Option<String>> = tokio::task::spawn_blocking(move || {
+        sources.iter().map(|raw| crate::source::validate_source(raw).err().map(|e| e.to_string())).collect::<Vec<_>>()
+    }).await.map_err(|e| anyhow!("import validate task: {e}"))?;
     let mut imported = 0;
     let mut errors = vec![];
-    for raw in req.sources {
-        match crate::source::validate_source(&raw) {
-            Ok(()) => match s.db.upsert_source(&raw).await {
+    for (raw, verdict) in req.sources.iter().zip(verdicts) {
+        match verdict {
+            None => match s.db.upsert_source(raw).await {
                 Ok(_) => imported += 1,
                 Err(e) => errors.push(e.to_string()),
             },
-            Err(e) => errors.push(e.to_string()),
+            Some(e) => errors.push(e),
         }
     }
     Ok(Json(json!({ "imported": imported, "errors": errors })))
@@ -909,6 +930,35 @@ pub struct DownloadPreviewReq {
     pub regex: Option<String>,
 }
 
+fn cool18_bbs(url: &str) -> String {
+    crate::cool18::parse_cool18_url(url)
+        .map(|r| match r {
+            crate::cool18::Cool18Ref::Thread { bbs, .. } => bbs,
+            crate::cool18::Cool18Ref::Search { bbs, .. } => bbs,
+        })
+        .unwrap_or_else(|| "bbs4".to_string())
+}
+
+fn web_preview_row(url: &str, fetched: crate::download::FetchedPage) -> crate::pixiv::PreviewRow {
+    crate::pixiv::PreviewRow {
+        url: url.to_string(),
+        ok: true,
+        title: fetched.page.title.clone(),
+        author: String::new(),
+        char_count: fetched.page.char_count,
+        snippet: crate::download::snippet(&fetched.page.paragraphs),
+        paragraphs: fetched.page.paragraphs,
+        cached: fetched.cached,
+        error: String::new(),
+        script: String::new(),
+        checked: true,
+        pixiv: None,
+        pages: Vec::new(),
+        page_count: 1,
+        cool18: None,
+    }
+}
+
 /// Preview pasted links into file groups (level 1 = file, level 2 =
 /// chapters). Pixiv links (series / novel / author page) resolve via
 /// the Pixiv plugin into one group per book; plain web links share
@@ -941,7 +991,7 @@ async fn download_preview(
         .ok()
         .flatten()
         .unwrap_or_default();
-    load_pixiv_interval(&s).await;
+    crate::scheduler::load_pixiv_interval(&s.db).await;
     let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
 
     let mut groups: Vec<PreviewGroup> = Vec::new();
@@ -983,23 +1033,7 @@ async fn download_preview(
             .iter()
             .zip(results)
             .map(|(url, res)| match res {
-                Ok(fetched) => PreviewRow {
-                    url: url.clone(),
-                    ok: true,
-                    title: fetched.page.title.clone(),
-                    author: String::new(),
-                    char_count: fetched.page.char_count,
-                    snippet: crate::download::snippet(&fetched.page.paragraphs),
-                    paragraphs: fetched.page.paragraphs,
-                    cached: fetched.cached,
-                    error: String::new(),
-                    script: String::new(),
-                    checked: true,
-                    pixiv: None,
-                    pages: Vec::new(),
-                    page_count: 1,
-                    cool18: None,
-                },
+                Ok(fetched) => web_preview_row(url, fetched),
                 Err(e) => PreviewRow::failed(url, e.to_string()),
             })
             .collect();
@@ -1011,23 +1045,52 @@ async fn download_preview(
         groups.push(PreviewGroup { name, rows });
     }
 
-    // Dedupe Pixiv chapters pasted via several links (cross-account
-    //拼书 often overlaps); first occurrence wins.
-    let mut seen = std::collections::HashSet::new();
+    // Dedupe Pixiv/cool18 chapters pasted via several links
+    // (cross-account 拼书 often overlaps). A duplicate is not just
+    // dropped: its checked state merges into the first occurrence,
+    // so pasting the same novel with #1 and #2 page hints keeps
+    // both pages checked.
+    let mut seen: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
     let mut dupes = 0usize;
-    for g in &mut groups {
-        g.rows.retain(|r| {
-            let key = match (&r.pixiv, &r.cool18) {
-                (Some(px), _) => format!("pixiv:{}", px.novel_id),
-                (None, Some(tid)) => format!("cool18:{tid}"),
-                (None, None) => return true,
+    let mut drop_rows: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for gi in 0..groups.len() {
+        for ri in 0..groups[gi].rows.len() {
+            let key = {
+                let r = &groups[gi].rows[ri];
+                match (&r.pixiv, &r.cool18) {
+                    (Some(px), _) => format!("pixiv:{}", px.novel_id),
+                    (None, Some(tid)) => {
+                        format!("cool18:{}:{tid}", cool18_bbs(&r.url))
+                    }
+                    (None, None) => continue,
+                }
             };
-            if seen.insert(key) {
-                true
-            } else {
-                dupes += 1;
-                false
+            match seen.get(&key) {
+                None => {
+                    seen.insert(key, (gi, ri));
+                }
+                Some(&(fgi, fri)) => {
+                    dupes += 1;
+                    drop_rows.insert((gi, ri));
+                    let (dup_checked, dup_pages): (bool, Vec<bool>) = {
+                        let r = &groups[gi].rows[ri];
+                        (r.checked, r.pages.iter().map(|p| p.checked).collect())
+                    };
+                    let first = &mut groups[fgi].rows[fri];
+                    first.checked = first.checked || dup_checked;
+                    for (p, dc) in first.pages.iter_mut().zip(dup_pages) {
+                        p.checked = p.checked || dc;
+                    }
+                }
             }
+        }
+    }
+    for (gi, g) in groups.iter_mut().enumerate() {
+        let mut ri = 0;
+        g.rows.retain(|_| {
+            let keep = !drop_rows.contains(&(gi, ri));
+            ri += 1;
+            keep
         });
     }
     groups.retain(|g| !g.rows.is_empty());
@@ -1066,7 +1129,7 @@ async fn download_fetch_one(
         .ok()
         .flatten()
         .unwrap_or_default();
-    load_pixiv_interval(&s).await;
+    crate::scheduler::load_pixiv_interval(&s.db).await;
     if let Some(px) = &req.pixiv {
         let row = crate::pixiv::fetch_one_row(&s.engine, &cookie, &px.novel_id)
             .await
@@ -1074,12 +1137,7 @@ async fn download_fetch_one(
         return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
     }
     if let Some(tid) = &req.cool18 {
-        let bbs = crate::cool18::parse_cool18_url(&req.url)
-            .map(|r| match r {
-                crate::cool18::Cool18Ref::Thread { bbs, .. } => bbs,
-                crate::cool18::Cool18Ref::Search { bbs, .. } => bbs,
-            })
-            .unwrap_or_else(|| "bbs4".to_string());
+        let bbs = cool18_bbs(&req.url);
         let row = crate::cool18::fetch_one_row(&s.engine, &bbs, tid)
             .await
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -1090,40 +1148,8 @@ async fn download_fetch_one(
     let fetched = crate::download::fetch_and_extract(&s.engine, &item, &spec, &cookie)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let row = crate::pixiv::PreviewRow {
-        url: req.url.clone(),
-        ok: true,
-        title: fetched.page.title.clone(),
-        author: String::new(),
-        char_count: fetched.page.char_count,
-        snippet: crate::download::snippet(&fetched.page.paragraphs),
-        paragraphs: fetched.page.paragraphs,
-        cached: fetched.cached,
-        error: String::new(),
-        script: String::new(),
-        checked: true,
-        pixiv: None,
-        pages: Vec::new(),
-        page_count: 1,
-        cool18: None,
-    };
+    let row = web_preview_row(&req.url, fetched);
     Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)))
-}
-
-async fn load_pixiv_interval(s: &AppState) {
-    let get = |key: &'static str| async move {
-        s.db.get_setting(key)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-    if let (Some(min), Some(max)) = (
-        get("pixiv_interval_min_ms").await,
-        get("pixiv_interval_max_ms").await,
-    ) {
-        crate::pixiv::set_interval(min, max);
-    }
 }
 
 async fn pixiv_cookie_status(State(s): State<AppState>) -> ApiResult<Json<Value>> {
@@ -1135,7 +1161,7 @@ async fn pixiv_cookie_status(State(s): State<AppState>) -> ApiResult<Json<Value>
         .flatten()
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
-    load_pixiv_interval(&s).await;
+    crate::scheduler::load_pixiv_interval(&s.db).await;
     let (min_ms, max_ms) = crate::pixiv::interval_ms();
     Ok(Json(json!({
         "configured": configured,
@@ -1185,7 +1211,7 @@ async fn download_create(
         return Err(ApiError::bad_request("download must contain 1..=300 chapters"));
     }
     let files = job.normalized_files();
-    for item in files.iter().flat_map(|f| f.items.iter()) {
+    for item in files.iter().flat_map(|f| f.normalized_sections()).flat_map(|sec| sec.items) {
         match url::Url::parse(item.url.trim()) {
             Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {}
             _ => return Err(ApiError::bad_request(format!("invalid url: {}", item.url))),
@@ -1214,7 +1240,21 @@ async fn get_progress(State(s): State<AppState>, Path(id): Path<String>) -> ApiR
     }))
 }
 
+/// Book must exist (no orphan progress/bookmark/tag rows) and the
+/// chapter index must be in range.
+async fn require_book_chapter(s: &AppState, id: &str, chapter_idx: i64, offset: i64) -> ApiResult<()> {
+    let book = s.db.get_book(id).await?.ok_or_else(|| ApiError::not_found(format!("book not found: {id}")))?;
+    if chapter_idx < 0 || (book.chapter_count > 0 && chapter_idx >= book.chapter_count) {
+        return Err(ApiError::bad_request(format!("chapter_idx {chapter_idx} out of range")));
+    }
+    if offset < 0 {
+        return Err(ApiError::bad_request("offset must be >= 0"));
+    }
+    Ok(())
+}
+
 async fn put_progress(State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<ProgressReq>) -> ApiResult<Json<Value>> {
+    require_book_chapter(&s, &id, req.chapter_idx, req.offset).await?;
     s.db.put_progress(&id, req.chapter_idx, req.offset).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1233,6 +1273,9 @@ pub struct ReadingTimeReq {
 }
 
 async fn add_reading_time(State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<ReadingTimeReq>) -> ApiResult<Json<Value>> {
+    if s.db.get_book(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("book not found: {id}")));
+    }
     // Clamp a single report to one hour: a stuck tab must not inflate stats.
     let seconds = req.seconds.clamp(0, 3600);
     s.db.add_reading_seconds(&id, seconds).await?;
@@ -1257,7 +1300,12 @@ async fn list_bookmarks(State(s): State<AppState>, Path(id): Path<String>) -> Ap
 }
 
 async fn add_bookmark(State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<BookmarkReq>) -> ApiResult<Json<Value>> {
-    let bid = s.db.add_bookmark(&id, req.chapter_idx, req.offset, req.note.as_deref().unwrap_or("")).await?;
+    require_book_chapter(&s, &id, req.chapter_idx, req.offset).await?;
+    let note = req.note.as_deref().unwrap_or("");
+    if note.chars().count() > 500 {
+        return Err(ApiError::bad_request("bookmark note too long (max 500 chars)"));
+    }
+    let bid = s.db.add_bookmark(&id, req.chapter_idx, req.offset, note).await?;
     Ok(Json(json!({ "id": bid })))
 }
 
@@ -1277,7 +1325,14 @@ async fn list_tags(State(s): State<AppState>, Path(id): Path<String>) -> ApiResu
 }
 
 async fn add_tag(State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<TagReq>) -> ApiResult<Json<Value>> {
-    s.db.add_tag(&id, &req.tag).await?;
+    if s.db.get_book(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("book not found: {id}")));
+    }
+    let tag = req.tag.trim();
+    if tag.is_empty() || tag.chars().count() > 64 {
+        return Err(ApiError::bad_request("tag must be 1..=64 chars"));
+    }
+    s.db.add_tag(&id, tag).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1496,7 +1551,7 @@ async fn find_task_table(s: &AppState, id: &str) -> ApiResult<Option<&'static st
             })
             .await?;
         if found {
-            return Ok(Some(if table == "scan_tasks" { "scan_tasks" } else { "crawl_tasks" }));
+            return Ok(Some(table));
         }
     }
     Ok(None)
@@ -1505,22 +1560,34 @@ async fn find_task_table(s: &AppState, id: &str) -> ApiResult<Option<&'static st
 /// Shared body of retry / pause / resume: find the task's table, set the
 /// status. (Retry and resume both set "pending" — the bodies were
 /// identical except for the status word.)
-async fn set_task_status_handler(s: &AppState, id: &str, status: &'static str) -> ApiResult<Json<Value>> {
+async fn set_task_status_handler(s: &AppState, id: &str, status: &'static str, allowed_from: &[&str], verb: &str) -> ApiResult<Json<Value>> {
     let table = find_task_table(s, id).await?.ok_or_else(|| ApiError::not_found(format!("task not found: {id}")))?;
+    // Guard the transition: pausing/retrying a running task used to
+    // be silently overwritten by finish_task (retry lost), and
+    // resuming a done task re-ran it. Running => 409.
+    let id_owned = id.to_string();
+    let current: Option<String> = s.db.call_db(move |c| {
+        use rusqlite::OptionalExtension;
+        c.query_row(&format!("SELECT status FROM {table} WHERE id=?1"), rusqlite::params![id_owned], |r| r.get(0)).optional()
+    }).await?;
+    let current = current.ok_or_else(|| ApiError::not_found(format!("task not found: {id}")))?;
+    if !allowed_from.contains(&current.as_str()) {
+        return Err(ApiError::conflict(format!("cannot {verb} a task in status {current}")));
+    }
     s.db.set_task_status(table, id, status).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn retry_task(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    set_task_status_handler(&s, &id, "pending").await
+    set_task_status_handler(&s, &id, "pending", &["failed", "paused", "done"], "retry").await
 }
 
 async fn pause_task(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    set_task_status_handler(&s, &id, "paused").await
+    set_task_status_handler(&s, &id, "paused", &["pending", "failed"], "pause").await
 }
 
 async fn resume_task(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
-    set_task_status_handler(&s, &id, "pending").await
+    set_task_status_handler(&s, &id, "pending", &["paused"], "resume").await
 }
 
 async fn task_stats(State(s): State<AppState>) -> ApiResult<Json<Value>> {

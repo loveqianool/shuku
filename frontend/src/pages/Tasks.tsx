@@ -1,59 +1,52 @@
 import { createSignal, For, Show, onMount, type Component } from "solid-js";
 import { api, type BookWithIssues, type TaskItem, type TaskStats } from "../lib/api";
+import { createPagedList, createSeq, errMsg } from "../lib/common";
 
 const Tasks: Component = () => {
   const [type, setType] = createSignal<"scan" | "crawl" | undefined>(undefined);
-  const [tasks, setTasks] = createSignal<TaskItem[]>([]);
-  const [total, setTotal] = createSignal(0);
-  const [page, setPage] = createSignal(1);
-  const [loadingMore, setLoadingMore] = createSignal(false);
+  // 已提交的筛选：加载更多按它翻页；换筛选时 loadFirst 让在途的
+  // 加载更多/旧筛选响应失效，不串到新列表里。
+  let submittedType: "scan" | "crawl" | undefined = undefined;
+  const paged = createPagedList((page) => api.listTasks(submittedType, undefined, page, 20));
+  const { items: tasks, total, loading, loadingMore, error, setError, loaded } = paged;
   const [stats, setStats] = createSignal<TaskStats | null>(null);
   const [issueBooks, setIssueBooks] = createSignal<BookWithIssues[]>([]);
-  const [error, setError] = createSignal("");
   const [ok, setOk] = createSignal("");
   const [scanPath, setScanPath] = createSignal("");
   const [crawlSource, setCrawlSource] = createSignal("");
   const [crawlUrl, setCrawlUrl] = createSignal("");
   const [pauseCrawl, setPauseCrawl] = createSignal(true);
 
-  const refresh = async () => {
-    try {
-      const [t, s] = await Promise.all([api.listTasks(type(), undefined, 1, 20), api.taskStats()]);
-      setTasks(t.items);
-      setTotal(t.total);
-      setPage(1);
-      setStats(s);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
+  const refreshSeq = createSeq();
+  const refresh = async (clear = false) => {
+    const my = refreshSeq.next();
+    submittedType = type();
+    const [okList, s] = await Promise.all([
+      paged.loadFirst(clear),
+      api.taskStats().catch(() => null),
+    ]);
+    if (!refreshSeq.isCurrent(my)) return;
+    if (s) setStats(s);
+    else if (okList) setError("任务统计加载失败");
     try {
       const r = await api.listBooksWithChapterIssues();
-      setIssueBooks(r.books);
+      if (refreshSeq.isCurrent(my)) setIssueBooks(r.books);
     } catch {
       /* 缺章列表失败不影响任务页 */
     }
   };
-  onMount(refresh);
+  onMount(() => void refresh());
 
-  // 加载更多：下一页追加到列表（刷新/换筛选条件时回到第 1 页）。
-  const loadMore = async () => {
-    if (loadingMore() || tasks().length >= total()) return;
-    setLoadingMore(true);
-    try {
-      const t = await api.listTasks(type(), undefined, page() + 1, 20);
-      setTasks([...tasks(), ...t.items]);
-      setPage(page() + 1);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
+  // 操作防连点：一个动作在途时其余动作直接忽略（连点触发扫描/重试
+  // 会重复入队）。
+  const [acting, setActing] = createSignal(false);
   const act = async (fn: () => Promise<unknown>, msg: string) => {
+    if (acting()) return;
+    setActing(true);
     setError(""); setOk("");
     try { await fn(); setOk(msg); await refresh(); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    catch (e) { setError(errMsg(e)); }
+    finally { setActing(false); }
   };
 
   return (
@@ -77,7 +70,7 @@ const Tasks: Component = () => {
         <label><input type="checkbox" checked={pauseCrawl()} onChange={(e) => setPauseCrawl(e.currentTarget.checked)} /> 重建索引时暂停爬虫</label>
         <button onClick={() => act(() => api.rebuildIndex(pauseCrawl()), "已触发重建索引")}>重建索引</button>
         <button onClick={() => act(() => api.triggerChapterCheck(), "已入队全库缺章检查")}>全库缺章检查</button>
-        <button onClick={refresh}>刷新</button>
+        <button onClick={() => void refresh()}>刷新</button>
       </div>
       <Show when={issueBooks().length > 0}>
         <div class="card">
@@ -96,7 +89,7 @@ const Tasks: Component = () => {
       <Show when={ok()}><p class="ok">{ok()}</p></Show>
 
       <div class="toolbar">
-        <select value={type() ?? ""} onChange={(e) => { const v = e.currentTarget.value; setType(v === "" ? undefined : (v as "scan" | "crawl")); refresh(); }}>
+        <select value={type() ?? ""} onChange={(e) => { const v = e.currentTarget.value; setType(v === "" ? undefined : (v as "scan" | "crawl")); void refresh(true); }}>
           <option value="">全部队列</option>
           <option value="scan">扫描队列</option>
           <option value="crawl">爬虫队列</option>
@@ -118,9 +111,10 @@ const Tasks: Component = () => {
           </div>
         )}
       </For>
-      <Show when={tasks().length === 0}><p class="muted">当前队列为空。</p></Show>
-      <Show when={tasks().length > 0 && tasks().length < total()}>
-        <button onClick={loadMore} disabled={loadingMore()}>
+      <Show when={loading() && tasks().length === 0}><p class="muted">加载中…</p></Show>
+      <Show when={loaded() && !loading() && tasks().length === 0}><p class="muted">当前队列为空。</p></Show>
+      <Show when={paged.hasMore()}>
+        <button onClick={() => void paged.loadMore()} disabled={loadingMore()}>
           {loadingMore() ? "加载中…" : `加载更多（还剩 ${total() - tasks().length} 条）`}
         </button>
       </Show>

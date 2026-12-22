@@ -109,21 +109,35 @@ impl Cache {
         let ttl = self.ttl(kind);
         {
             let mut mem = crate::lock_or_poisoned(&self.mem);
-            if let Some((body, at, _)) = mem.get(&key) {
-                if at.elapsed() < Duration::from_secs(ttl as u64) {
+            if let Some((body, at, stored_ttl)) = mem.get(&key) {
+                // Expiry is by the entry's own remaining TTL (a DB hit
+                // re-enters memory with only its remaining lifetime).
+                if *stored_ttl > 0 && at.elapsed() < Duration::from_secs(*stored_ttl as u64) {
                     return Some(body.clone());
                 }
-                // Expired: drop it instead of leaving it resident forever.
                 mem.remove(&key);
             }
         }
         let hash = url_hash(&format!("{}:{url}", kind.as_str()));
         let now = chrono::Utc::now().timestamp();
-        if let Ok(Some((_u, body))) = self.db.cache_get(&hash, now).await {
-            let mut mem = crate::lock_or_poisoned(&self.mem);
-            mem.insert(key, (body.clone(), Instant::now(), ttl));
-            evict_locked(&mut mem);
-            return Some(body);
+        // Read fetched_at/ttl too: re-entering memory with a fresh
+        // full TTL would stretch the entry to nearly 2xTTL.
+        let row = self.db.call_db(move |c| {
+            use rusqlite::OptionalExtension;
+            c.query_row(
+                "SELECT body, fetched_at, ttl_seconds FROM source_cache WHERE url_hash=?1",
+                rusqlite::params![hash],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            ).optional()
+        }).await;
+        if let Ok(Some((body, fetched_at, db_ttl))) = row {
+            let remaining = fetched_at + db_ttl.min(ttl) - now;
+            if remaining > 0 {
+                let mut mem = crate::lock_or_poisoned(&self.mem);
+                mem.insert(key, (body.clone(), Instant::now(), remaining));
+                evict_locked(&mut mem);
+                return Some(body);
+            }
         }
         None
     }

@@ -1,23 +1,38 @@
-import { createSignal, onCleanup, onMount, Show, type Component } from "solid-js";
-import { readerChrome } from "./lib/readerChrome";
-import Bookshelf from "./pages/Bookshelf";
-import Recent from "./pages/Recent";
-import SearchPage from "./pages/SearchPage";
-import SemanticSearch from "./pages/SemanticSearch";
-import Reader from "./pages/Reader";
-import Sources from "./pages/Sources";
-import Duplicates from "./pages/Duplicates";
-import Stats from "./pages/Stats";
-import SourceTest from "./pages/SourceTest";
-import Picker from "./pages/Picker";
-import Tasks from "./pages/Tasks";
-import Download from "./pages/Download";
+import { createSignal, lazy, onCleanup, onMount, Show, Suspense, type Component } from "solid-js";
+
+// 路由级懒加载：各页面拆独立 chunk，CodeMirror（书源页）、虚拟列表
+// （书库页）等不再进首屏包。chunk 仍被 SW 预缓存（vite.config 的
+// globPatterns 覆盖全部 js，仅繁简词典除外），离线打开各页不受影响，
+// PWA 自动更新照旧。
+const Bookshelf = lazy(() => import("./pages/Bookshelf"));
+const Recent = lazy(() => import("./pages/Recent"));
+const SearchPage = lazy(() => import("./pages/SearchPage"));
+const SemanticSearch = lazy(() => import("./pages/SemanticSearch"));
+const Reader = lazy(() => import("./pages/Reader"));
+const Sources = lazy(() => import("./pages/Sources"));
+const Duplicates = lazy(() => import("./pages/Duplicates"));
+const Stats = lazy(() => import("./pages/Stats"));
+const SourceTest = lazy(() => import("./pages/SourceTest"));
+const Picker = lazy(() => import("./pages/Picker"));
+const Tasks = lazy(() => import("./pages/Tasks"));
+const Download = lazy(() => import("./pages/Download"));
 
 export interface Route {
   name: "books" | "recent" | "search" | "semantic" | "read" | "sources" | "test" | "picker" | "tasks" | "duplicates" | "stats" | "download";
   bookId?: string;
   chapterIdx?: number;
   sourceId?: string;
+}
+
+/** 畸形百分号编码（如手改 hash 里的 %E0%A4%A）会让 decodeURIComponent
+ * 抛 URIError，parseHash 在首帧调用即白屏。解不开就用原文段，后端
+ * 查不到自然报错，不拖垮整个应用。 */
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
 }
 
 function parseHash(): Route {
@@ -28,12 +43,12 @@ function parseHash(): Route {
   if (parts[0] === "semantic") return { name: "semantic" };
   if (parts[0] === "read" && parts[1]) {
     const n = Number(parts[2]);
-    return { name: "read", bookId: decodeURIComponent(parts[1]), chapterIdx: parts[2] && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0 };
+    return { name: "read", bookId: safeDecode(parts[1]), chapterIdx: parts[2] && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0 };
   }
   if (parts[0] === "sources" && parts[2] === "test")
-    return { name: "test", sourceId: decodeURIComponent(parts[1]) };
+    return { name: "test", sourceId: safeDecode(parts[1]) };
   if (parts[0] === "sources" && parts[2] === "pick")
-    return { name: "picker", sourceId: decodeURIComponent(parts[1]) };
+    return { name: "picker", sourceId: safeDecode(parts[1]) };
   if (parts[0] === "picker") return { name: "picker" };
   if (parts[0] === "sources") return { name: "sources" };
   if (parts[0] === "duplicates") return { name: "duplicates" };
@@ -94,8 +109,9 @@ const App: Component = () => {
 
   return (
     <div class="app">
+      {/* 阅读页不渲染顶栏（点正文只出底栏），其余页恒显示。 */}
       <Show when={route().name !== "read"}>
-      <nav class="nav" classList={{ "nav-overlay": route().name === "read" }}>
+      <nav class="nav">
         <a href="#/" class={route().name === "books" ? "brand active" : "brand"}>📚 书库</a>
         <a href="#/recent" class={route().name === "recent" ? "active" : ""}>最近阅读</a>
         <a href="#/search" class={route().name === "search" ? "active" : ""}>检索</a>
@@ -112,8 +128,13 @@ const App: Component = () => {
       </nav>
       </Show>
       <Show when={!online()}>
-        <div class="offline-note">离线状态：仅可查看已缓存的静态资源与最近阅读章节。</div>
+        {/* 阅读页横幅改 fixed 浮层（.offline-note-read）：在文档流里时
+            阅读中网络变化会把正文顶移一截。 */}
+        <div class="offline-note" classList={{ "offline-note-read": route().name === "read" }}>
+          离线状态：仅可查看已缓存的静态资源与最近阅读章节。
+        </div>
       </Show>
+      <Suspense fallback={<p class="muted">加载中…</p>}>
       <Show when={route().name === "books"}><Bookshelf /></Show>
       <Show when={route().name === "recent"}><Recent /></Show>
       <Show when={route().name === "search"}><SearchPage /></Show>
@@ -132,6 +153,7 @@ const App: Component = () => {
       <Show when={route().name === "download"}><Download /></Show>
       <Show when={route().name === "duplicates"}><Duplicates /></Show>
       <Show when={route().name === "stats"}><Stats /></Show>
+      </Suspense>
     </div>
   );
 };

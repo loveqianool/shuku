@@ -1,4 +1,4 @@
-import { createSignal, createEffect, createMemo, For, Show, onCleanup, onMount, type Component } from "solid-js";
+import { createSignal, createEffect, createMemo, For, Show, onCleanup, onMount, untrack, type Component } from "solid-js";
 import { readerChrome as showChrome, setReaderChrome as setShowChrome } from "../lib/readerChrome";
 import { api, type Book, type Chapter, type ChapterMeta, type ChapterIssue, type SearchHit, type BookMatch } from "../lib/api";
 import { downloadBook, deleteOfflineBook, offlineChapterCount } from "../lib/offline";
@@ -15,12 +15,15 @@ function renderTextWithHighlights(text: string, highlights: Highlight[]) {
     const next: typeof parts = [];
     for (const p of parts) {
       if (p.anno) { next.push(p); continue; }
-      const idx = p.text.indexOf(h.text);
-      if (idx < 0) { next.push(p); continue; }
-      if (idx > 0) next.push({ text: p.text.slice(0, idx), anno: false });
-      next.push({ text: h.text, anno: true });
-      if (idx + h.text.length < p.text.length)
-        next.push({ text: p.text.slice(idx + h.text.length), anno: false });
+      // 同一段里同一批注片段出现多次时全部标出（以前只标首处）。
+      let rest = p.text;
+      for (;;) {
+        const idx = rest.indexOf(h.text);
+        if (idx < 0) { if (rest) next.push({ text: rest, anno: false }); break; }
+        if (idx > 0) next.push({ text: rest.slice(0, idx), anno: false });
+        next.push({ text: h.text, anno: true });
+        rest = rest.slice(idx + h.text.length);
+      }
     }
     parts.splice(0, parts.length, ...next);
   }
@@ -64,19 +67,38 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   const [settings, setSettings] = createSignal<ReaderSettings>(loadSettings());
   const [error, setError] = createSignal("");
   const [loading, setLoading] = createSignal(false);
-  // 逐章追加/前補進行中（防重入；初始載入用 loading）。
-  const [loadingMore, setLoadingMore] = createSignal(false);
-  // 追加/前補抓章失敗時置真，顯示「點此重試」（抓失敗不應靜默卡住）。
-  const [loadMoreError, setLoadMoreError] = createSignal(false);
-  // 批注按章存（瀑布流同時渲染多章，單一 highlights signal 不夠用）。
-  const [highlightsByChapter, setHighlightsByChapter] = createSignal<Record<number, Highlight[]>>({});
+  // 追加/前补各用一个 loading：共用一个时，在途的追加会挡住前补
+  // （fillViewport 直接退出，短章页面比视口矮滚不动），反之亦然。
+  const [loadingAppend, setLoadingAppend] = createSignal(false);
+  const [loadingPrepend, setLoadingPrepend] = createSignal(false);
+  // 抓章失败记方向：重试按钮要重试对的方向，提示条也要出现在对的一端
+  // （前补失败的提示以前挂在底部，用户在顶部根本看不到）。
+  const [loadMoreError, setLoadMoreError] = createSignal<"append" | "prepend" | null>(null);
+  // 批注按章各一个 signal：以前整表一个 signal，每追加一章换新对象，
+  // 所有已载段落的 For 全量重建 DOM。按章拆后追加只惊动新章。
+  const highlightSignals = new Map<number, ReturnType<typeof createSignal<Highlight[]>>>();
+  const highlightsFor = (i: number): Highlight[] => highlightSignals.get(i)?.[0]() ?? [];
+  const setHighlightsFor = (i: number, list: Highlight[]) => {
+    let sig = highlightSignals.get(i);
+    if (!sig) { sig = createSignal<Highlight[]>(list); highlightSignals.set(i, sig); return; }
+    sig[1](list);
+  };
   const [selText, setSelText] = createSignal("");
+  // 选区实际所在章（高8）：批注不能用视口顶部的 idx，下一章露出
+  // 部分选的词会被存进上一章。选区记录时从 anchorNode 的 section 取。
+  const [selChapter, setSelChapter] = createSignal<number | null>(null);
   const [noteInput, setNoteInput] = createSignal("");
   const [inBookQ, setInBookQ] = createSignal("");
   const [inBookHits, setInBookHits] = createSignal<SearchHit[]>([]);
   const [inBookTotal, setInBookTotal] = createSignal(0);
   const [inBookSearching, setInBookSearching] = createSignal(false);
   const [searchDone, setSearchDone] = createSignal(false);
+  // 出结果时的搜索词：高亮/标题用它，不用输入框当前值（用户改了输入
+  // 框还没搜，点旧结果却拿新词去标亮，定位不到）。
+  const [searchedQ, setSearchedQ] = createSignal("");
+  // 书内搜索序号守卫（中29）：连搜时慢的旧响应不能覆盖快的。
+  let searchSeq = 0;
+  let matchesLoading = false;
   // 本书内搜索：逐个列出全部出现处（另一家阅读器的交互），点一个跳去那一处。
   const [inBookMatches, setInBookMatches] = createSignal<BookMatch[]>([]);
   const [inBookMatchTotal, setInBookMatchTotal] = createSignal(0);
@@ -93,21 +115,6 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   const [scrollFrac, setScrollFrac] = createSignal(0);
   // 竖向全书滑杆拖动中的值（null 表示没在拖），松手才跳章，免得拖动时反复加载。
   const [bookDrag, setBookDrag] = createSignal<number | null>(null);
-  // 顶栏两行叠放：App 导航（阅读页 fixed 浮层）+ 阅读器顶栏（fixed）。
-  // 导航高度随屏宽换行而变，量实高再把阅读器顶栏顶到导航下方，
-  // 免得两栏在视口顶部重叠；窗口变宽/窄时重测。
-  const [navH, setNavH] = createSignal(0);
-  const measureBars = () => {
-    const nav = document.querySelector(".nav") as HTMLElement | null;
-    setNavH(nav ? nav.offsetHeight : 0);
-  };
-  createEffect(() => {
-    if (showChrome()) requestAnimationFrame(measureBars);
-  });
-  onMount(() => {
-    window.addEventListener("resize", measureBars);
-    onCleanup(() => window.removeEventListener("resize", measureBars));
-  });
   // 竖向全书滑杆拖动提示：只显示全书百分比（不按章节），停 1.2 秒后淡出消失。
   const [bookTip, setBookTip] = createSignal<{ pct: number } | null>(null);
   const [tipFading, setTipFading] = createSignal(false);
@@ -136,7 +143,21 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   // 某章的 <section> 元素（data-chapter-idx 定位，搜尋/跳轉時圈定範圍）。
   const chapterEl = (i: number) =>
     contentRef?.querySelector(`[data-chapter-idx="${i}"]`) as HTMLElement | null;
+  // 已载章节连续，section 是 contentRef 的直接子元素：按下标取，
+  // 滚动每帧不用 querySelector。取不到/对不上再退回 querySelector。
+  const sectionAt = (i: number): HTMLElement | null => {
+    const pos = i - minLoaded();
+    const el = pos >= 0 ? contentRef?.children[pos] as HTMLElement | undefined : undefined;
+    return el && Number(el.dataset.chapterIdx) === i ? el : chapterEl(i);
+  };
   const currentChapter = () => chapters().find((c) => c.chapter_idx === idx()) ?? null;
+  // 阅读线：视口顶下 120px。当前章判定与章内进度 frac 都以它为准，
+  // frac = 阅读线在章内的位置比例（文本比例），不是滚动行程比；
+  // 短章不再一露面就整章计入（中25）。
+  const READ_LINE = 120;
+  const chapterScrollTop = (el: HTMLElement, frac: number) =>
+    frac <= 0 ? el.offsetTop
+      : Math.max(0, el.offsetTop + Math.min(1, frac) * el.scrollHeight - READ_LINE);
   // 当前章里搜索词的出现次数：放 createMemo，只在当前章或 searchTerm
   // 变化时重算；以前写在 JSX 里，滚动换章就对整章段落重做一次 split。
   const currentChapterHitCount = createMemo(() => {
@@ -146,52 +167,61 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       .reduce((n, p) => n + (p.text ?? "").split(term).length - 1, 0);
   });
 
-  // 当前选中处定位：目标章渲染好之后，把该章第 currentOccurrence 个
-  // mark.search-hit 单独标亮（search-hit-current）并滚到它。只在当前
-  // 章节就是选中处所在的章节时定位，避免换章途中用旧的序号去滚新章。
-  createEffect(() => {
-    const k = currentOccurrence();
-    const term = searchTerm();
-    void chapters();
-    if (k < 0 || !term) return;
-    const m = inBookMatches()[currentMatch()];
-    if (!m || m.chapter_idx !== idx()) return;
-    requestAnimationFrame(() => {
-      const sec = chapterEl(m.chapter_idx);
-      if (!sec) return;
-      const marks = sec.querySelectorAll("mark.search-hit");
-      if (k >= marks.length) return;
-      marks.forEach((el) => el.classList.remove("search-hit-current"));
-      const el = marks[k];
-      el.classList.add("search-hit-current");
-      el.scrollIntoView({ block: "center" });
-    });
-  });
+  // 搜索选中处定位：显式调用，不用 effect。旧 effect 依赖 chapters()，
+  // 跳到匹配处后继续读、每追加/前补一章就重跑 scrollIntoView 把人
+  // 拽回匹配处；且要求匹配章==idx()，点已载入章节的结果（不改 idx）
+  // 或重复点同一处都无反应。显式定位只在点结果/上一处下一处时跑。
+  const locateSearchMark = (chapterIdx: number, occurrenceIdx: number) => {
+    const sec = chapterEl(chapterIdx);
+    if (!sec) return;
+    contentRef?.querySelectorAll("mark.search-hit-current")
+      .forEach((el) => el.classList.remove("search-hit-current"));
+    const marks = sec.querySelectorAll("mark.search-hit");
+    if (marks.length === 0) {
+      // 词只在标题里/跨段/繁简转换后对不上：至少滚到该章。
+      sec.scrollIntoView({ block: "start" });
+      return;
+    }
+    const k = occurrenceIdx >= 0 ? Math.min(occurrenceIdx, marks.length - 1) : 0;
+    marks[k].classList.add("search-hit-current");
+    marks[k].scrollIntoView({ block: "center" });
+  };
   const [sameAuthor, setSameAuthor] = createSignal<Book[]>([]);
   // 整本离线状态（实际查 Cache Storage）。
   const [offlineCount, setOfflineCount] = createSignal<number | null>(null);
   const [downloading, setDownloading] = createSignal(false);
   const [downloadProgress, setDownloadProgress] = createSignal(0);
+  let offlineSeq = 0;
   const refreshOffline = () => {
     const n = toc().length;
-    if (n > 0) offlineChapterCount(props.bookId, n).then(setOfflineCount);
+    const bid = props.bookId;
+    const seq = ++offlineSeq;
+    if (n > 0) offlineChapterCount(bid, n).then((c) => {
+      if (seq === offlineSeq && bid === props.bookId) setOfflineCount(c);
+    });
   };
   createEffect(() => {
     if (toc().length > 0) refreshOffline();
   });
   const downloadWholeBook = async () => {
     const n = toc().length;
+    const bid = props.bookId;
     if (n === 0 || downloading()) return;
     setDownloading(true);
     setDownloadProgress(0);
     const controller = new AbortController();
     downloadController = controller;
     try {
-      await downloadBook(props.bookId, n, setDownloadProgress, { signal: controller.signal });
+      await downloadBook(bid, n, (done) => {
+        if (bid === props.bookId && downloadController === controller) setDownloadProgress(done);
+      }, { signal: controller.signal });
     } finally {
-      downloadController = undefined;
-      setDownloading(false);
-      refreshOffline();
+      // 换书/卸载已 abort 并清掉 controller 时，旧 finally 不要动新状态。
+      if (downloadController === controller) {
+        downloadController = undefined;
+        setDownloading(false);
+        if (bid === props.bookId) refreshOffline();
+      }
     }
   };
   // 取消整本离线：中断进行中的章节请求，worker 循环停下来不再取下一章。
@@ -200,22 +230,30 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     downloadController?.abort();
   };
   const clearOffline = async () => {
-    await deleteOfflineBook(props.bookId, toc().length);
-    refreshOffline();
+    const bid = props.bookId;
+    await deleteOfflineBook(bid, toc().length);
+    if (bid === props.bookId) refreshOffline();
   };
+  // 卸载时中断整本下载，别让它在后台继续跑（换书时在换书 effect 里 abort）。
+  onCleanup(() => downloadController?.abort());
 
   // 缺章/乱章检查（章节序号不连续、空章节）。
   const [chapterIssues, setChapterIssues] = createSignal<ChapterIssue[] | null>(null);
   const [checkingChapters, setCheckingChapters] = createSignal(false);
+  let checkSeq = 0;
   const checkChapters = async () => {
+    const bid = props.bookId;
+    const seq = ++checkSeq;
     setCheckingChapters(true);
     try {
-      const res = await api.checkChapterIssues(props.bookId);
+      const res = await api.checkChapterIssues(bid);
+      if (seq !== checkSeq || bid !== props.bookId) return;
       setChapterIssues(res.issues);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === checkSeq && bid === props.bookId)
+        setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setCheckingChapters(false);
+      if (seq === checkSeq) setCheckingChapters(false);
     }
   };
   // 繁简转换：词典按需加载（opencc-js/cn2t 约 1MB，t2cn 约 100KB，
@@ -317,7 +355,11 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     saveSettings(next);
   };
 
-  const loadToc = async (bid: string) => {
+  // 换书序号：与跳章序号 loadSeq 分开。resetToChapter 自增 loadSeq
+  // 以前会把同作者列表/getBook/目录的回调判为过期丢掉，推荐大概率
+  // 加载不出来；这些只跟换书走，用 bookSeq 守卫。
+  let bookSeq = 0;
+  const loadToc = async (bid: string, bseq: number) => {
     // 500/页（后端 PageQuery 上限），首页后已知 total，其余页并行拉、
     // 按页号拼回顺序；1 万章的书从 50 次串行往返降到 20 次并行。
     const first = await api.listChapters(bid, 1, 500);
@@ -326,10 +368,14 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       Array.from({ length: Math.max(0, pages - 1) }, (_, k) => api.listChapters(bid, k + 2, 500)),
     );
     const all = [...first.items, ...rest.flatMap((r) => r.items)];
-    // 只认当前这本书：换书后旧的 TOC 响应直接丢弃。不用 loadSeq 守卫，
-    // 因为 resetToChapter 也会自增 loadSeq，会把目录误判为过期。
-    if (bid !== props.bookId) return;
+    if (bseq !== bookSeq || bid !== props.bookId) return;
     setToc(all);
+    // 存档/深链章节超界且目录晚到：刚才那次载入已失败，这里夹紧重试，
+    // 别只剩一条错误挂着（低46）。
+    if (all.length > 0 && chapters().length === 0 && lastResetIdx >= all.length) {
+      void resetToChapter(all.length - 1);
+      return;
+    }
     // 目录到了：如果页面还矮（初始章太短），把后续章节补进来。
     void fillViewport();
   };
@@ -349,55 +395,83 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     }
   };
   const loadHighlightsFor = (i: number) => {
-    setHighlightsByChapter((prev) => ({ ...prev, [i]: loadHighlights(props.bookId, i) }));
+    setHighlightsFor(i, loadHighlights(props.bookId, i));
+  };
+  // 已载窗口上限（高9）：自然滚动一直追加会无上限累积 DOM。超过上限
+  // 把远离视口的一端卸掉（往回滚时前补会重新载入），卸前量高度、
+  // 卸后补偿滚动位置，视口内容不动。
+  const MAX_LOADED = 15;
+  const pruneLoaded = (dir: "append" | "prepend") => {
+    const list = chapters();
+    if (list.length <= MAX_LOADED) return;
+    if (dir === "append") {
+      // 只卸当前章之前至少两章的，免得卸掉正在读的。
+      const drop = list.filter((c) => c.chapter_idx < idx() - 2)
+        .slice(0, list.length - MAX_LOADED);
+      if (drop.length === 0) return;
+      const dropSet = new Set(drop.map((c) => c.chapter_idx));
+      const kept = list.find((c) => !dropSet.has(c.chapter_idx));
+      const keptTopBefore = kept ? chapterEl(kept.chapter_idx)?.offsetTop ?? 0 : 0;
+      setChapters((prev) => prev.filter((c) => !dropSet.has(c.chapter_idx)));
+      // 位移 = 保留首章 offsetTop 的变化（含 section 间 margin）。
+      const keptTopAfter = kept ? chapterEl(kept.chapter_idx)?.offsetTop ?? 0 : 0;
+      const shift = keptTopBefore - keptTopAfter;
+      if (shift > 0) window.scrollTo(0, Math.max(0, window.scrollY - shift));
+    } else {
+      const drop = list.filter((c) => c.chapter_idx > idx() + 2)
+        .slice(-(list.length - MAX_LOADED));
+      if (drop.length === 0) return;
+      const dropSet = new Set(drop.map((c) => c.chapter_idx));
+      setChapters((prev) => prev.filter((c) => !dropSet.has(c.chapter_idx)));
+    }
   };
 
-  // 往后追加一章（滚到底触发）。返 false 表示没载入（已到底/在载/序号过期）。
-  // 注意：finally 必须无条件清 loadingMore。旧代码用 `if (seq === loadSeq)`
-  // 守住，跳章/拖滑杆令 loadSeq 自增时，过期的追加永远清不掉 loadingMore，
-  // 之后所有追加都被 `loadingMore()` 挡住，永久卡在「加载下一章中…」。
+  // 往后追加一章（滚到底触发）。返 false 表示没载入（已到底/在载/失败）。
+  // finally 只清自己这一代的 loading：跳章/换书已把标志复位并自增
+  // loadSeq，过期追加的 finally 若无条件清，会把新追加的标志误清。
   const appendOne = async (): Promise<boolean> => {
     const total = toc().length;
     const next = maxLoaded() + 1;
-    if (total === 0 || next >= total || loadingMore()) return false;
-    setLoadingMore(true);
-    setLoadMoreError(false);
+    if (total === 0 || next >= total || loadingAppend()) return false;
+    setLoadingAppend(true);
+    if (loadMoreError() === "append") setLoadMoreError(null);
     const seq = loadSeq;
     try {
       const ch = await fetchOne(next, seq);
       if (seq !== loadSeq) return false; // 过期：已有更新的操作接手，不是失败
-      if (!ch) { setLoadMoreError(true); return false; } // 真抓失败，显示重试
+      if (!ch) { setLoadMoreError("append"); return false; }
       loadHighlightsFor(next);
       setChapters((prev) => [...prev, ch]);
+      pruneLoaded("append");
+      void fillViewport();
       return true;
     } finally {
-      setLoadingMore(false);
+      if (seq === loadSeq) setLoadingAppend(false);
     }
   };
-  // 往前补一章（滚到顶触发）。前补会把已读内容往下顶，载完按增加的高度
-  // 把滚动位置补回去，视口内容不动。
+  // 往前补一章（滚到顶触发）。前补把已读内容往下顶，载完按新章高度
+  // 补偿当前滚动位置（用当前 scrollY 而不是载入前的：载入期间用户
+  // 自己滚了，无条件 scrollTo 旧位置会把人拽回去，中31）。
   const prependOne = async (): Promise<boolean> => {
     const prev = minLoaded() - 1;
-    if (prev < 0 || loadingMore()) return false;
-    setLoadingMore(true);
-    setLoadMoreError(false);
+    if (prev < 0 || loadingPrepend()) return false;
+    setLoadingPrepend(true);
+    if (loadMoreError() === "prepend") setLoadMoreError(null);
     const seq = loadSeq;
-    const beforeH = document.documentElement.scrollHeight;
-    const beforeY = window.scrollY;
     try {
       const ch = await fetchOne(prev, seq);
       if (seq !== loadSeq) return false;
-      if (!ch) { setLoadMoreError(true); return false; }
+      if (!ch) { setLoadMoreError("prepend"); return false; }
       loadHighlightsFor(prev);
+      const oldFirstTop = chapterEl(prev + 1)?.offsetTop ?? 0;
       setChapters((prevChs) => [ch, ...prevChs]);
-      requestAnimationFrame(() => {
-        if (seq !== loadSeq) return;
-        const afterH = document.documentElement.scrollHeight;
-        window.scrollTo(0, beforeY + (afterH - beforeH));
-      });
+      const shift = (chapterEl(prev + 1)?.offsetTop ?? oldFirstTop) - oldFirstTop;
+      if (shift > 0) window.scrollTo(0, window.scrollY + shift);
+      pruneLoaded("prepend");
+      void fillViewport();
       return true;
     } finally {
-      setLoadingMore(false);
+      if (seq === loadSeq) setLoadingPrepend(false);
     }
   };
 
@@ -407,13 +481,25 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   // loadToc 完成后也调一次，两种到货顺序都兜住。
   const fillViewport = async () => {
     const seq = loadSeq;
+    const bid = props.bookId;
     // 等一帧让 Solid 把刚载入的章节渲染出来，再量高度。
     await new Promise((r) => requestAnimationFrame(r));
-    while (seq === loadSeq) {
+    while (seq === loadSeq && bid === props.bookId) {
       if (chapters().length === 0) return;
       if (document.documentElement.scrollHeight > window.innerHeight + 600) return;
-      const ok = await appendOne();
-      if (!ok) return; // 已到底 / 在载 / 序号过期
+      // 有追加/前补在途就等它完成再判断，别直接退出（高10）。
+      if (loadingAppend() || loadingPrepend()) {
+        await new Promise((r) => requestAnimationFrame(r));
+        continue;
+      }
+      const total = toc().length;
+      let ok = false;
+      if (total > 0 && maxLoaded() < total - 1) ok = await appendOne();
+      // 已到末章（或目录未到）且页面仍矮：往前补上一章，否则总高
+      // 不足一屏滚不动，上一章永远补不进来（中24）。
+      else if (minLoaded() > 0) ok = await prependOne();
+      else return; // 目录未到且无前章可补：loadToc 完成后会再调一次
+      if (!ok) return; // 抓失败（重试条已显示）/ 已无可补
       await new Promise((r) => requestAnimationFrame(r));
     }
   };
@@ -421,23 +507,33 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   // 跳转：把载入窗口重置到目标章（只留目标章，免得远跳时一次抓幾十章），
   // 再滚到章内位置。opts.frac：章内 0..1；opts.offsetPx：恢复进度用的
   // 章内像素偏移；opts.scroll=false 时只载入不滚动（搜尋定位由 effect 接手）。
+  // 最近一次 reset 的目标章（目录晚到时判断存档是否超界用，低46）。
+  let lastResetIdx = -1;
   const resetToChapter = async (
-    i: number,
+    rawI: number,
     opts?: { frac?: number; offsetPx?: number; scroll?: boolean },
   ) => {
+    // 章节号夹紧：存档/深链超界时落到末章，别只剩错误条（低46）。
+    const total = toc().length;
+    const i = Math.max(0, total > 0 ? Math.min(rawI, total - 1) : rawI);
+    lastResetIdx = rawI;
     const seq = ++loadSeq;
     setLoading(true);
+    setLoadingAppend(false);
+    setLoadingPrepend(false);
+    setLoadMoreError(null);
     setError("");
     stopSpeaking();
     try {
       const ch = await fetchOne(i, seq);
       if (seq !== loadSeq || !ch) return;
-      setHighlightsByChapter({ [i]: loadHighlights(props.bookId, i) });
+      loadHighlightsFor(i);
       setChapters([ch]);
       setIdx(i);
       setSelText("");
+      setSelChapter(null);
       // 用 replaceState 更新深链（不触发 hashchange → App 路由重算，
-      // 免得换书 effect 被重複觸發、loadSeq 自增令在途的追加漏清 loadingMore）。
+      // 免得换书 effect 被重复触发、loadSeq 自增作废在途追加）。
       history.replaceState(null, "", `#/read/${encodeURIComponent(props.bookId)}/${i}`);
       // 把页面补到能滚动为止（不 await，不阻塞定位）：只预载一章不够，
       // 短章连着短章时页面还是比视口矮，照样滚不动。
@@ -447,10 +543,9 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
         if (seq !== loadSeq) return;
         const el = chapterEl(i);
         if (el) {
-          const max = Math.max(0, el.scrollHeight - window.innerHeight);
-          const top = el.offsetTop + (opts?.offsetPx !== undefined
-            ? Math.min(opts.offsetPx, max)
-            : (opts?.frac ?? 0) * max);
+          const top = opts?.offsetPx !== undefined
+            ? el.offsetTop + Math.min(opts.offsetPx, Math.max(0, el.scrollHeight - window.innerHeight))
+            : chapterScrollTop(el, opts?.frac ?? 0);
           window.scrollTo(0, top);
           setScrollFrac(getScrollFrac());
         }
@@ -471,16 +566,71 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   };
 
   // 目录/滑杆/搜尋的跳章：已载入就直接滚过去，没载入才重置窗口。
-  const jumpToChapter = async (i: number, frac = 0) => {
+  const jumpToChapter = async (rawI: number, frac = 0) => {
+    const total = toc().length;
+    const i = Math.max(0, total > 0 ? Math.min(rawI, total - 1) : rawI);
+    stopSpeaking();
+    setLoadMoreError(null);
     const el = chapterEl(i);
     if (el) {
-      const max = Math.max(0, el.scrollHeight - window.innerHeight);
-      window.scrollTo({ top: el.offsetTop + frac * max });
+      window.scrollTo({ top: chapterScrollTop(el, frac) });
       setIdx(i);
+      setScrollFrac(getScrollFrac());
       return;
     }
     await resetToChapter(i, { frac });
   };
+
+  // 滚动进度自动保存（防抖 1s）。offset 是章内像素偏移（scrollY - 章节
+  // section 顶），与旧 Progress 格式兼容。
+  // 待保存进度带 bookId：以前保存时才读 props.bookId，滚动后 1 秒内
+  // 换书会把 A 的进度写进 B（高7）。换书/卸载/切后台时立刻写掉。
+  let pendingSave: { bookId: string; chapter_idx: number; offset: number } | null = null;
+  const flushPendingSave = () => {
+    clearTimeout(saveTimer);
+    const p = pendingSave;
+    pendingSave = null;
+    if (p) api.saveProgress(p.bookId, { chapter_idx: p.chapter_idx, offset: p.offset }).catch(() => {});
+  };
+  const scheduleSaveProgress = (offset: number) => {
+    pendingSave = { bookId: props.bookId, chapter_idx: idx(), offset };
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushPendingSave, 1000);
+  };
+  onCleanup(flushPendingSave);
+
+  // 阅读时长：页面可见且章节已加载时每秒累计，满 60 秒上报一次；
+  // 累计带 bookId，换书/退出/切后台时把剩余秒数报给对的那本书。
+  let pendingSeconds = 0;
+  let readingBookId = "";
+  const flushReadingTime = () => {
+    if (pendingSeconds <= 0 || !readingBookId) return;
+    const s = pendingSeconds;
+    const bid = readingBookId;
+    pendingSeconds = 0;
+    api.addReadingTime(bid, s).catch(() => {});
+  };
+  const readTimer = setInterval(() => {
+    if (document.visibilityState === "visible" && chapters().length > 0) {
+      if (readingBookId !== props.bookId) { flushReadingTime(); readingBookId = props.bookId; }
+      pendingSeconds += 1;
+      if (pendingSeconds >= 60) flushReadingTime();
+    }
+  }, 1000);
+  onCleanup(() => { clearInterval(readTimer); flushReadingTime(); stopSpeaking(); });
+  // 关页/杀 PWA 时防抖期进度与阅读时长别丢（低47）：切后台/页面
+  // 隐藏就立写。pagehide 时 fetch 可能被浏览器取消，visibilitychange
+  // 隐藏通常先到，那一次的请求一般能发出去。
+  onMount(() => {
+    const flushAll = () => { flushPendingSave(); flushReadingTime(); };
+    const onVis = () => { if (document.visibilityState === "hidden") flushAll(); };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", flushAll);
+    onCleanup(() => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", flushAll);
+    });
+  });
 
   // 搜索状态复位（三处共用：换书 effect、clearSearch、searchInBook 开头）。
   // 不含 inBookQ：searchInBook 先取 q 再复位；clearSearch 另行清 q；
@@ -493,124 +643,127 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     setInBookHits([]);
     setInBookTotal(0);
     setSearchTerm("");
+    setSearchedQ("");
     setCurrentMatch(-1);
     setCurrentOccurrence(-1);
     setSearchDone(false);
   };
 
   createEffect(() => {
-    const seq = ++loadSeq;
     const bid = props.bookId;
-    // 换书：清掉上本书的搜索/目录/设置等状态，免得旧内容闪一下。
+    const initIdx = untrack(() => props.initialIdx);
+    const bseq = ++bookSeq;
+    ++loadSeq; // 作废在途的章节抓取/追加
+    searchSeq++; // 作废在途的书内搜索
+    checkSeq++;
+    // 先把上本书的防抖进度/阅读时长写掉（带的是旧 bookId，高7）。
+    flushPendingSave();
+    flushReadingTime();
+    // 整本下载跟书走：换书就中断，别下完落到新界面（中29/低47）。
+    downloadController?.abort();
+    downloadController = undefined;
+    setDownloading(false);
+    setDownloadProgress(0);
+    // 全状态复位（中28）：同作者换书不卸载，旧 error/选区/离线计数/
+    // 滑杆拖动态/朗读/底栏都不能带到新书。
     setInBookQ("");
     resetSearchState();
-    setPanel(null);
-    setPanel(null);
+    setInBookSearching(false);
     setPanel(null);
     setChapterIssues(null);
+    setCheckingChapters(false);
     setSameAuthor([]);
     setScrollFrac(0);
     setChapters([]);
-    setHighlightsByChapter({});
+    highlightSignals.clear();
     setBook(null);
     setToc([]);
+    setError("");
+    setSelText("");
+    setSelChapter(null);
+    setNoteInput("");
+    setOfflineCount(null);
+    setBookDrag(null);
+    setBookTip(null);
+    setLoadingAppend(false);
+    setLoadingPrepend(false);
+    setLoadMoreError(null);
+    setIdx(initIdx);
+    stopSpeaking();
+    setShowChrome(false);
     api.getBook(bid).then((b) => {
-      if (seq !== loadSeq) return;
+      if (bseq !== bookSeq) return;
       setBook(b);
       // 同作者归组：后端 author 过滤是子串匹配，前端再按全等过滤。
+      // 守卫用 bookSeq：resetToChapter 自增 loadSeq 不再误杀（高7）。
       if (b.author) {
         api.listBooks({ author: b.author, page: 1, page_size: 100 })
-          .then((res) => { if (seq === loadSeq) setSameAuthor(res.items.filter((x) => x.author === b.author && x.id !== bid)); })
+          .then((res) => { if (bseq === bookSeq) setSameAuthor(res.items.filter((x) => x.author === b.author && x.id !== bid)); })
           .catch(() => {});
       }
-    }).catch((e) => { if (seq === loadSeq) setError(String(e)); });
-    loadToc(bid).catch((e) => { if (bid === props.bookId) setError(String(e)); });
-    // 恢复进度：无明确章节时跳到上次章节，并按章内像素偏移滚回去
-    // （以前只跳章不恢复章内位置，读一半的章节每次都回章首）。
-    api.getProgress(bid)
-      .then((p) => {
-        if (seq !== loadSeq) return;
-        if (props.initialIdx === 0) resetToChapter(p.chapter_idx, { offsetPx: p.offset });
-        else resetToChapter(props.initialIdx);
-      })
-      .catch(() => { if (seq === loadSeq) resetToChapter(props.initialIdx); });
-  });
-
-  // 滚动进度自动保存（防抖 1s）。offset 是章内像素偏移（scrollY - 章节
-  // section 顶），与旧 Progress 格式兼容。
-  // 待保存的进度（防抖期内）：退出阅读器时立刻写掉，不只清掉定时器。
-  // 以前 1 秒内返回书库会把这次保存直接丢掉，最近阅读就不更新。
-  let pendingSave: { chapter_idx: number; offset: number } | null = null;
-  const scheduleSaveProgress = (offset: number) => {
-    pendingSave = { chapter_idx: idx(), offset };
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      const p = pendingSave;
-      pendingSave = null;
-      if (p) api.saveProgress(props.bookId, p).catch(() => {});
-    }, 1000);
-  };
-  onCleanup(() => {
-    clearTimeout(saveTimer);
-    const p = pendingSave;
-    pendingSave = null;
-    if (p) api.saveProgress(props.bookId, p).catch(() => {});
-  });
-
-  // 阅读时长：页面可见且章节已加载时每秒累计，满 60 秒上报一次，
-  // 退出阅读器时把剩余秒数一起上报。
-  let pendingSeconds = 0;
-  const flushReadingTime = () => {
-    if (pendingSeconds <= 0) return;
-    const s = pendingSeconds;
-    pendingSeconds = 0;
-    api.addReadingTime(props.bookId, s).catch(() => {});
-  };
-  const readTimer = setInterval(() => {
-    if (document.visibilityState === "visible" && chapters().length > 0) {
-      pendingSeconds += 1;
-      if (pendingSeconds >= 60) flushReadingTime();
+    }).catch((e) => { if (bseq === bookSeq) setError(String(e)); });
+    loadToc(bid, bseq).catch((e) => { if (bseq === bookSeq) setError(String(e)); });
+    // 深链是否带明确章节：#/read/id/0 是明确要第 0 章，不能当
+    // 「无章节」去恢复进度（低46）；#/read/id（同作者链接）才恢复。
+    const hashParts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+    const explicitIdx = hashParts[0] === "read" && hashParts.length >= 3;
+    if (explicitIdx) {
+      void resetToChapter(initIdx);
+    } else {
+      // 恢复进度：跳到上次章节，并按章内像素偏移滚回去。
+      api.getProgress(bid)
+        .then((p) => {
+          if (bseq !== bookSeq) return;
+          void resetToChapter(p.chapter_idx, { offsetPx: p.offset });
+        })
+        .catch(() => { if (bseq === bookSeq) void resetToChapter(initIdx); });
     }
-  }, 1000);
-  onCleanup(() => { clearInterval(readTimer); flushReadingTime(); stopSpeaking(); });
+  });
 
-  // 当前章内滚动进度（0..1）：章比视口矮时整章可见即算读完（frac=1）。
+  // 当前章内滚动进度（0..1）：阅读线在章内的位置比例（文本比例）。
+  // 以前章高≤视口直接 frac=1，短章一露面整章权重瞬间计入、滑杆
+  // 跳变（中25）；现在随滚动渐变，阅读线越过章尾时才到 1，正好
+  // 与 idx 切换到下一章的时刻对齐。
   const getScrollFrac = () => {
-    const el = chapterEl(idx());
-    if (!el) return 0;
-    const h = el.scrollHeight;
-    const off = window.scrollY - el.offsetTop;
-    if (h <= window.innerHeight) return off >= 0 ? 1 : 0;
-    return Math.min(1, Math.max(0, off / (h - window.innerHeight)));
+    const el = sectionAt(idx());
+    if (!el || el.scrollHeight <= 0) return 0;
+    const doc = document.documentElement;
+    // 末章滚到页底算读完（短末章阅读线走不到章尾，滑杆到不了 100%）。
+    if (toc().length > 0 && idx() >= toc().length - 1
+      && window.innerHeight + window.scrollY >= doc.scrollHeight - 2) return 1;
+    return Math.min(1, Math.max(0,
+      (window.scrollY + READ_LINE - el.offsetTop) / el.scrollHeight));
   };
   const scrollToFrac = (f: number) => {
-    const el = chapterEl(idx());
+    const el = sectionAt(idx());
     if (!el) return;
-    const max = Math.max(0, el.scrollHeight - window.innerHeight);
-    window.scrollTo({ top: el.offsetTop + Math.min(1, Math.max(0, f)) * max });
+    window.scrollTo({ top: chapterScrollTop(el, f) });
   };
-  // 按滚动位置定当前章：视口顶部（120px 容差）所在的最后一章。
+  // 按滚动位置定当前章：阅读线所在的最后一章。二分查找 section 的
+  // offsetTop，不再每帧 querySelectorAll + 逐个 getBoundingClientRect
+  // 强制 layout（中32）。
   const updateCurrentFromScroll = () => {
-    const els = contentRef?.querySelectorAll("[data-chapter-idx]");
-    if (!els || els.length === 0) return;
-    let current = -1;
-    els.forEach((el) => {
-      const r = (el as HTMLElement).getBoundingClientRect();
-      if (r.top <= 120) current = Number((el as HTMLElement).dataset.chapterIdx);
-    });
-    if (current === -1) current = Number((els[0] as HTMLElement).dataset.chapterIdx);
-    if (current !== -1 && current !== idx()) {
-      setIdx(current);
-      // 同上：replaceState 不触发 hashchange，滚动换章不惊动路由。
-      history.replaceState(null, "", `#/read/${encodeURIComponent(props.bookId)}/${current}`);
+    const kids = contentRef?.children;
+    if (!kids || kids.length === 0) return;
+    const line = window.scrollY + READ_LINE;
+    let lo = 0;
+    let hi = kids.length - 1;
+    let found = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if ((kids[mid] as HTMLElement).offsetTop <= line) { found = mid; lo = mid + 1; }
+      else hi = mid - 1;
     }
+    const current = Number((kids[found] as HTMLElement).dataset.chapterIdx);
+    if (!Number.isFinite(current) || current === idx()) return;
+    // 自然滚动换章停朗读（低47，与注释一致；跳章在 reset/jump 里停）。
+    if (speaking()) stopSpeaking();
+    setIdx(current);
+    // replaceState 不触发 hashchange，滚动换章不惊动路由。
+    history.replaceState(null, "", `#/read/${encodeURIComponent(props.bookId)}/${current}`);
   };
   // 整页滚动：同步当前章与章内进度、防抖保存进度，并触发瀑布流载入。
-  // 靠近底部 1200px 载下一章；靠近顶部 400px 补上一章。
-  // rAF 合并：scroll 事件只预约下一帧，一帧内集中跑一次
-  // updateCurrentFromScroll + setScrollFrac + 触发 append/prepend；
-  // 以前每事件都全量查 DOM（querySelectorAll + 每 section 一次
-  // getBoundingClientRect 强制 layout），长书滚动掉帧。
+  // 靠近底部 1200px 载下一章；靠近顶部 400px 补上一章。rAF 合并。
   let scrollRaf: number | undefined;
   const onWinScroll = () => {
     if (scrollRaf !== undefined) return;
@@ -618,7 +771,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       scrollRaf = undefined;
       updateCurrentFromScroll();
       setScrollFrac(getScrollFrac());
-      const el = chapterEl(idx());
+      const el = sectionAt(idx());
       if (el) scheduleSaveProgress(Math.max(0, window.scrollY - el.offsetTop));
       const doc = document.documentElement;
       if (window.innerHeight + window.scrollY >= doc.scrollHeight - 1200) void appendOne();
@@ -631,33 +784,48 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     if (scrollRaf !== undefined) cancelAnimationFrame(scrollRaf);
   });
 
-  // 全书进度按字数加权（空章/短章不占百分比，滑杆位置≈文本位置）；
-  // 字数未知（缓存书）时退回按章等权。
-  const chapterWeights = () => {
+  // 全书进度按字数加权（滑杆位置≈文本位置）。权重表 memo 化并带
+  // 前缀和：以前 bookPct 每帧对整个 toc map+reduce（中32）。
+  // char_count 为 0/缺失的章（缓存书）给一个小默认权重（已知章
+  // 平均的 5%、至少 50 字），否则滑杆上隐形拖不到（中26）；全为
+  // 0 时退回按章等权。
+  const chapterWeights = createMemo(() => {
     const list = toc();
-    const weights = list.map((c) => Math.max(0, c.char_count ?? 0));
-    const total = weights.reduce((a, b) => a + b, 0);
-    return total > 0 ? { weights, total } : { weights: list.map(() => 1), total: list.length };
-  };
-  const bookPct = () => {
-    const { weights, total } = chapterWeights();
-    if (total === 0) return 0;
-    let before = 0;
-    for (let i = 0; i < idx() && i < weights.length; i++) before += weights[i];
-    return ((before + (weights[idx()] ?? 0) * scrollFrac()) / total) * 100;
-  };
-  // 全书百分比 → {target 章序号, frac 章内位置 0..1}（按字数定位）。
-  const pctToChapterPos = (pct: number) => {
-    const { weights, total } = chapterWeights();
-    const n = weights.length;
-    let pos = (Math.min(100, Math.max(0, pct)) / 100) * total;
-    for (let i = 0; i < n; i++) {
-      if (pos < weights[i] || i === n - 1) {
-        return { target: i, frac: weights[i] > 0 ? Math.min(1, pos / weights[i]) : 0 };
-      }
-      pos -= weights[i];
+    const raw = list.map((c) => Math.max(0, c.char_count ?? 0));
+    const known = raw.filter((w) => w > 0);
+    let weights: number[];
+    if (known.length === 0) {
+      weights = list.map(() => 1);
+    } else {
+      const avg = known.reduce((a, b) => a + b, 0) / known.length;
+      const fallback = Math.max(50, Math.round(avg * 0.05));
+      weights = raw.map((w) => (w > 0 ? w : fallback));
     }
-    return { target: 0, frac: 0 };
+    const prefix: number[] = new Array(weights.length + 1).fill(0);
+    for (let i = 0; i < weights.length; i++) prefix[i + 1] = prefix[i] + weights[i];
+    return { weights, prefix, total: prefix[weights.length] };
+  });
+  const bookPct = createMemo(() => {
+    const { weights, prefix, total } = chapterWeights();
+    if (total === 0) return 0;
+    const i = Math.min(Math.max(idx(), 0), weights.length - 1);
+    return ((prefix[i] + (weights[i] ?? 0) * scrollFrac()) / total) * 100;
+  });
+  // 全书百分比 → {target 章序号, frac 章内位置 0..1}（按字数二分定位）。
+  const pctToChapterPos = (pct: number) => {
+    const { weights, prefix, total } = chapterWeights();
+    const n = weights.length;
+    if (n === 0) return { target: 0, frac: 0 };
+    const pos = (Math.min(100, Math.max(0, pct)) / 100) * total;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (prefix[mid + 1] <= pos) lo = mid + 1;
+      else hi = mid;
+    }
+    const w = weights[lo];
+    return { target: lo, frac: w > 0 ? Math.min(1, Math.max(0, (pos - prefix[lo]) / w)) : 0 };
   };
   // 竖向全书滑杆拖动：按全书百分比连续定位，不按章节跳。
   // 落到目标章的对应位置，而不是章首；同章时只滚动。
@@ -692,6 +860,41 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   // （不用 scrollIntoView，它会连外层正文一起滚走）。目录后到（刚打开
   // 时还没载完）时 toc() 变化会再跑一次。
   let tocListRef: HTMLDivElement | undefined;
+  // 目录窗口化（中32）：一次只渲染当前章前后各 100 章，滚到边缘再
+  // 扩窗；几千章的书不再一次渲染全部按钮。
+  const TOC_WINDOW = 100;
+  const [tocRange, setTocRange] = createSignal<[number, number]>([0, TOC_WINDOW * 2]);
+  const openToc = () => {
+    if (panel() === "toc") { setPanel(null); return; }
+    setTocRange([Math.max(0, idx() - TOC_WINDOW), idx() + TOC_WINDOW]);
+    setPanel("toc");
+  };
+  const onTocScroll = () => {
+    const list = tocListRef;
+    if (!list) return;
+    const [start, end] = tocRange();
+    const total = toc().length;
+    if (list.scrollTop < 400 && start > 0) {
+      const newStart = Math.max(0, start - TOC_WINDOW * 2);
+      // 窗口封顶：上方扩窗的同时卸掉下方远端，滚多远 DOM 都不膨胀。
+      setTocRange([newStart, Math.min(end, newStart + TOC_WINDOW * 6)]);
+      // 上方补了内容，按原首项的新位置把滚动补回去，视口里的项不动。
+      requestAnimationFrame(() => {
+        const el = list.children[start - newStart] as HTMLElement | undefined;
+        if (el) list.scrollTop += el.offsetTop;
+      });
+    } else if (list.scrollHeight - list.scrollTop - list.clientHeight < 400 && end < total) {
+      const newEnd = Math.min(total, end + TOC_WINDOW * 2);
+      const newStart = Math.max(start, newEnd - TOC_WINDOW * 6);
+      if (newStart > start) {
+        const keptTop = (list.children[newStart - start] as HTMLElement | undefined)?.offsetTop ?? 0;
+        setTocRange([newStart, newEnd]);
+        requestAnimationFrame(() => { list.scrollTop -= keptTop; });
+      } else {
+        setTocRange([start, newEnd]);
+      }
+    }
+  };
   const centerTocOnCurrent = () => {
     if (!showToc()) return;
     const list = tocListRef;
@@ -727,56 +930,91 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     if (pressMoved) return;
     window.getSelection()?.removeAllRanges();
     setSelText("");
+    setSelChapter(null);
     setShowChrome(!showChrome());
   };
 
-  const onSelect = () => {
-    // 只有拖动选词才记选区；点按不记（toggleChrome 随后会清掉残留选区，
-    // 免得选词条闪一下）。
-    if (!pressMoved) return;
+  // 记录当前选区：文本 + 选区实际所在章（从 anchorNode 的 section
+  // 取，高8）。选区不在正文里/太短太长就不记（也不清已记的：点
+  // 批注输入框会让选区折叠，清了批注条就没了）。
+  const recordSelection = () => {
     const sel = window.getSelection();
-    const t = sel?.toString().trim() ?? "";
-    setSelText(t.length > 1 && t.length < 500 ? t : "");
+    if (!sel || sel.isCollapsed) return;
+    const t = sel.toString().trim();
+    if (t.length <= 1 || t.length >= 500) return;
+    const node = sel.anchorNode;
+    const el = node instanceof Element ? node : node?.parentElement;
+    const sec = el?.closest("[data-chapter-idx]") as HTMLElement | null;
+    if (!sec || !contentRef?.contains(sec)) return;
+    setSelText(t);
+    setSelChapter(Number(sec.dataset.chapterIdx));
   };
+  const onSelect = () => {
+    // 鼠标拖动选词松手时记；点按不记（toggleChrome 随后会清掉残留
+    // 选区，免得选词条闪一下）。
+    if (!pressMoved) return;
+    recordSelection();
+  };
+  // 移动端长按选词不触发 mouseup（中33）：监听 selectionchange，
+  // 延迟 250ms 再记——点按清选区时延迟后选区已折叠，不会误记；
+  // 长按选区稳定，延迟后正常记上。触摸结束也补记一次。
+  let selTimer: ReturnType<typeof setTimeout> | undefined;
+  onMount(() => {
+    const onSelChange = () => {
+      clearTimeout(selTimer);
+      selTimer = setTimeout(recordSelection, 250);
+    };
+    document.addEventListener("selectionchange", onSelChange);
+    onCleanup(() => {
+      document.removeEventListener("selectionchange", onSelChange);
+      clearTimeout(selTimer);
+    });
+  });
 
   const addHighlight = () => {
     const t = selText();
     if (!t) return;
-    const cur = idx();
-    const next = [...(highlightsByChapter()[cur] ?? []), { text: t, note: noteInput() || undefined, created_at: Date.now() }];
-    setHighlightsByChapter((prev) => ({ ...prev, [cur]: next }));
+    const cur = selChapter() ?? idx();
+    // 跨段选区按行拆成多个片段分别存（低46）：整段带换行存进去
+    // 在任何一段里都匹配不到，批注永远显示不出来。
+    const frags = t.split(/\n+/).map((x) => x.trim()).filter((x) => x.length > 1);
+    const note = noteInput() || undefined;
+    const added = (frags.length ? frags : [t]).map((text) => ({ text, note, created_at: Date.now() }));
+    const next = [...highlightsFor(cur), ...added];
+    setHighlightsFor(cur, next);
     saveHighlights(props.bookId, cur, next);
     setSelText("");
+    setSelChapter(null);
     setNoteInput("");
     window.getSelection()?.removeAllRanges();
   };
 
-  // 点搜索结果跳章的共用骨架：定 term → 关搜索面板 → 章未载入则
-  // resetToChapter(scroll:false) → 定选中处（currentOccurrence 的
-  // effect 接手标亮并滚动定位）。两处对 currentMatch/currentOccurrence
-  // 的语义不同：jumpToSearchHit 传 (-1, -1)（只标亮该词全部出现处，
-  // 再由它自己滚到第一处）；jumpToMatch 传 (i, k)（选中第 i 处）。
+  // 点搜索结果跳章的共用骨架：定 term（用出结果时的词，中30）→
+  // 关搜索面板 → 章未载入则 resetToChapter(scroll:false) → 显式定位
+  // 到那一处（高5/高6：已载入的章、重复点同一处也要滚）。两处对
+  // currentMatch/currentOccurrence 的语义不同：jumpToSearchHit 传
+  // (-1, -1)（标亮全部出现处，定位到第一处）；jumpToMatch 传 (i, k)。
   const jumpToMatchAt = async (chapterIdx: number, matchIndex: number, occurrenceIdx: number) => {
     // 跳转时让搜索框失焦，收起手机键盘（否则键盘一直盖着底栏，目录/搜索点不到）。
     searchInputRef?.blur();
     (document.activeElement as HTMLElement | null)?.blur?.();
-    setSearchTerm(inBookQ().trim());
+    setSearchTerm(searchedQ() || inBookQ().trim());
     setCurrentMatch(matchIndex);
+    setCurrentOccurrence(occurrenceIdx);
     setPanel(null);
+    stopSpeaking();
     if (!chapterEl(chapterIdx)) {
-      setCurrentOccurrence(-1);
       await resetToChapter(chapterIdx, { scroll: false });
     }
-    setCurrentOccurrence(occurrenceIdx);
+    // 等 searchTerm 引起的段落重切分/新章渲染落定再定位。
+    await new Promise((r) => requestAnimationFrame(r));
+    await new Promise((r) => requestAnimationFrame(r));
+    locateSearchMark(chapterIdx, occurrenceIdx);
   };
 
   // 点章节搜索结果（拼音回退时用）：跳到那章，标亮该词全部出现处，滚到第一处。
   const jumpToSearchHit = async (h: SearchHit) => {
-    setInBookHits([]);
     await jumpToMatchAt(h.chapter_idx, -1, -1);
-    requestAnimationFrame(() => {
-      chapterEl(h.chapter_idx)?.querySelector("mark.search-hit")?.scrollIntoView({ block: "center" });
-    });
   };
 
   // 点搜索结果：跳到那一处（不是只跳章），标亮该词全部出现处，
@@ -806,49 +1044,63 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   };
 
   const loadMoreMatches = async () => {
-    const q = inBookQ().trim();
-    if (!q || inBookMatches().length >= inBookMatchTotal()) return;
+    const q = searchedQ();
+    const bid = props.bookId;
+    // 双击/连点不重复追加同一页（中29）。
+    if (!q || matchesLoading || inBookMatches().length >= inBookMatchTotal()) return;
+    const seq = searchSeq;
     const next = inBookMatchPage() + 1;
+    matchesLoading = true;
     try {
-      const res = await api.listMatches(props.bookId, q, next, 500);
-      setInBookMatches([...inBookMatches(), ...res.items]);
+      const res = await api.listMatches(bid, q, next, 500);
+      if (seq !== searchSeq || bid !== props.bookId) return;
+      setInBookMatches((prev) => [...prev, ...res.items]);
       setInBookMatchPage(next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === searchSeq && bid === props.bookId)
+        setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      matchesLoading = false;
     }
   };
 
   const clearSearch = () => {
+    searchSeq++; // 在途搜索结果别再落回来
     setInBookQ("");
     resetSearchState();
   };
 
   const searchInBook = async () => {
     const q = inBookQ().trim();
+    const bid = props.bookId;
     if (!q) return;
+    const seq = ++searchSeq;
     resetSearchState();
+    setSearchedQ(q);
     setInBookSearching(true);
     try {
-      const res = await api.listMatches(props.bookId, q, 1, 500);
+      const res = await api.listMatches(bid, q, 1, 500);
+      if (seq !== searchSeq || bid !== props.bookId) return;
       setInBookMatches(res.items);
       setInBookMatchTotal(res.total);
       setInBookMatchPage(1);
       if (res.total === 0) {
         // 没有字面出现处（例如打拼音）：回退到按章节分组的搜索。
-        const ch = await api.search(q, "all", 1, 20, props.bookId);
+        const ch = await api.search(q, "all", 1, 20, bid);
+        if (seq !== searchSeq || bid !== props.bookId) return;
         setInBookHits(ch.items);
         setInBookTotal(ch.total);
       }
       setSearchDone(true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === searchSeq && bid === props.bookId)
+        setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setInBookSearching(false);
+      if (seq === searchSeq) setInBookSearching(false);
     }
   };
 
   const s = () => settings();
-  const curHighlights = () => highlightsByChapter()[idx()] ?? [];
 
   return (
     <div class="reader">
@@ -872,7 +1124,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
           </div>
           <Show when={inBookMatches().length > 0}>
             <div class="match-list" ref={matchListRef}>
-              <strong>本书内搜索「{inBookQ()}」：共 {inBookMatchTotal()} 处</strong>
+              <strong>本书内搜索「{searchedQ()}」：共 {inBookMatchTotal()} 处</strong>
               <button onClick={clearSearch}>清除</button>
               <For each={inBookMatches()}>
                 {(m, i) => (
@@ -909,9 +1161,9 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
               </For>
             </div>
           </Show>
-          <Show when={inBookMatches().length === 0 && inBookHits().length === 0 && searchDone() && inBookQ().trim() !== ""}>
+          <Show when={inBookMatches().length === 0 && inBookHits().length === 0 && searchDone() && searchedQ() !== ""}>
             <div class="match-list">
-              <span class="muted">没有找到「{inBookQ()}」</span>
+              <span class="muted">没有找到「{searchedQ()}」</span>
               <button onClick={clearSearch}>清除</button>
             </div>
           </Show>
@@ -919,7 +1171,11 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       </Show>
 
       <Show when={searchTerm() && showChrome()}>
-        <div class="card row">
+        <div class="card row" style={{
+          position: "fixed", top: "8px", left: "50%", transform: "translateX(-50%)",
+          width: "min(720px, calc(100% - 24px))", "z-index": 25, "box-sizing": "border-box",
+          margin: "0", display: "flex", gap: "8px", "align-items": "center", "flex-wrap": "wrap",
+        }}>
           <Show when={currentMatch() >= 0} fallback={
             <span>搜索「{searchTerm()}」：本章 {currentChapterHitCount()} 处</span>
           }>
@@ -937,8 +1193,8 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
             <strong>目录</strong>
             <button onClick={() => setPanel(null)}>✕</button>
           </div>
-          <div class="toc-list" ref={tocListRef}>
-            <For each={toc()}>
+          <div class="toc-list" ref={tocListRef} onScroll={onTocScroll}>
+            <For each={toc().slice(tocRange()[0], tocRange()[1])}>
               {(c) => (
                 <button class={c.idx === idx() ? "current" : ""} onClick={() => { setPanel(null); void jumpToChapter(c.idx); }}>
                   {c.title}
@@ -1027,15 +1283,30 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       <Show when={loading()}><p class="muted">加载章节中…</p></Show>
 
       <Show when={selText()}>
-        <div class="card row">
+        <div class="card row" style={{
+          position: "fixed", bottom: "76px", left: "50%", transform: "translateX(-50%)",
+          width: "min(720px, calc(100% - 24px))", "z-index": 25, "box-sizing": "border-box",
+          margin: "0", display: "flex", gap: "8px", "align-items": "center", "flex-wrap": "wrap",
+        }}>
           <span class="muted">已选 {selText().length} 字</span>
           <input placeholder="批注（可选）" value={noteInput()} onInput={(e) => setNoteInput(e.currentTarget.value)} />
           <button class="primary" onClick={addHighlight}>添加批注高亮</button>
-          <button onClick={() => { setSelText(""); window.getSelection()?.removeAllRanges(); }}>取消</button>
+          <button onClick={() => { setSelText(""); setSelChapter(null); window.getSelection()?.removeAllRanges(); }}>取消</button>
         </div>
       </Show>
 
-      {/* 瀑布流正文：已载章节按顺序连续渲染，整页滚动。点正文开合顶栏/底栏。 */}
+      <Show when={loadingPrepend()}>
+        <p class="muted">加载上一章中…</p>
+      </Show>
+      <Show when={loadMoreError() === "prepend" && !loadingPrepend()}>
+        <p class="muted">
+          加载上一章失败（网络或服务异常）{" "}
+          <button onClick={() => void prependOne()}>点此重试</button>{" "}
+          <button onClick={() => setLoadMoreError(null)}>关闭</button>
+        </p>
+      </Show>
+
+      {/* 瀑布流正文：已载章节按顺序连续渲染，整页滚动。点正文只开合底栏。 */}
       <div
         ref={contentRef}
         class="reader-content"
@@ -1044,9 +1315,11 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
           "font-size": `${s().fontSize}px`,
           "line-height": String(s().lineHeight),
           "text-indent": `${s().indent}em`,
+          "overflow-anchor": "none",
         }}
         onClick={toggleChrome}
         onMouseUp={onSelect}
+        onTouchEnd={() => setTimeout(recordSelection, 50)}
         onPointerDown={onContentPointerDown}
         onPointerMove={onContentPointerMove}
       >
@@ -1058,9 +1331,9 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
                 {(p) => (
                   <Show when={p.img} fallback={
                     <p>
-                      <For each={renderTextWithHighlights(p.text ?? "", highlightsByChapter()[ch.chapter_idx] ?? [])}>
+                      <For each={renderTextWithHighlights(p.text ?? "", highlightsFor(ch.chapter_idx))}>
                         {(part) => part.anno ? (
-                          <mark class="anno" title={(highlightsByChapter()[ch.chapter_idx] ?? []).find((h) => h.text === part.text)?.note ?? ""}>
+                          <mark class="anno" title={(highlightsFor(ch.chapter_idx)).find((h) => h.text === part.text)?.note ?? ""}>
                             {/* 批注内也要切搜索词，否则词落在批注里就标不出来、定位不到 */}
                             <For each={splitOnTerm(part.text, searchTerm())}>
                               {(sp) => sp.hit ? <mark class="search-hit">{disp(sp.text)}</mark> : <>{disp(sp.text)}</>}
@@ -1080,17 +1353,18 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
                 )}
               </For>
               {/* 当前章的批注列表（跟在该章末尾，只在当前章有批注时显示）。 */}
-              <Show when={ch.chapter_idx === idx() && curHighlights().length > 0}>
-                <div class="card">
-                  <strong>本章批注（{curHighlights().length}）</strong>
-                  <For each={curHighlights()}>
+              <Show when={ch.chapter_idx === idx() && highlightsFor(ch.chapter_idx).length > 0}>
+                <div class="card" onClick={(e) => e.stopPropagation()}>
+                  <strong>本章批注（{highlightsFor(ch.chapter_idx).length}）</strong>
+                  <For each={highlightsFor(ch.chapter_idx)}>
                     {(h, i) => (
                       <p class="muted">
                         <mark class="anno">{h.text.slice(0, 40)}</mark> {h.note ?? ""}
-                        <button onClick={() => {
-                          const next = curHighlights().filter((_, j) => j !== i());
-                          setHighlightsByChapter((prev) => ({ ...prev, [idx()]: next }));
-                          saveHighlights(props.bookId, idx(), next);
+                        <button onClick={(e) => {
+                          e.stopPropagation();
+                          const next = highlightsFor(ch.chapter_idx).filter((_, j) => j !== i());
+                          setHighlightsFor(ch.chapter_idx, next);
+                          saveHighlights(props.bookId, ch.chapter_idx, next);
                         }}>删</button>
                       </p>
                     )}
@@ -1101,13 +1375,14 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
           )}
         </For>
       </div>
-      <Show when={loadingMore()}>
+      <Show when={loadingAppend()}>
         <p class="muted">加载下一章中…</p>
       </Show>
-      <Show when={loadMoreError() && !loadingMore()}>
+      <Show when={loadMoreError() === "append" && !loadingAppend()}>
         <p class="muted">
           加载下一章失败（网络或服务异常）{" "}
-          <button onClick={() => { setLoadMoreError(false); void appendOne(); }}>点此重试</button>
+          <button onClick={() => void appendOne()}>点此重试</button>{" "}
+          <button onClick={() => setLoadMoreError(null)}>关闭</button>
         </p>
       </Show>
 
@@ -1134,9 +1409,9 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
         <div class="reader-bottombar">
           <div class="bar-actions">
             <a href="#/" class="bar-back">‹ 书库</a>
-            <button onClick={() => { setPanel(null); setPanel(null); setPanel(panel() === "toc" ? null : "toc"); }}>📑 目录</button>
+            <button onClick={openToc}>📑 目录</button>
             <button onClick={openSearch}>🔍 搜索</button>
-            <button onClick={() => { setPanel(null); setPanel(null); setPanel(panel() === "settings" ? null : "settings"); }}>⚙️ 设置</button>
+            <button onClick={() => setPanel(panel() === "settings" ? null : "settings")}>⚙️ 设置</button>
           </div>
         </div>
       </Show>

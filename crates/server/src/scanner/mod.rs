@@ -99,12 +99,14 @@ async fn mark_batch_broken(db: &Database, batch: &[PublishItem]) {
 async fn publish_batch(
     db: &Database,
     search: &Arc<SearchIndex>,
-    batch: Vec<PublishItem>,
+    mut batch: Vec<PublishItem>,
     data_dir: &Path,
 ) -> Vec<ScanOutcome> {
+    // Move (not clone) the chapter texts into the index call: a batch
+    // of big books is hundreds of MB of text.
     let tuples: Vec<(u64, String, String, String, Vec<(String, String)>)> = batch
-        .iter()
-        .map(|b| (b.id_num, b.title.clone(), b.author.clone(), "local".to_string(), b.chapter_tuples.clone()))
+        .iter_mut()
+        .map(|b| (b.id_num, b.title.clone(), b.author.clone(), "local".to_string(), std::mem::take(&mut b.chapter_tuples)))
         .collect();
     let search2 = search.clone();
     let indexed = tokio::task::spawn_blocking(move || search2.index_books(&tuples)).await;
@@ -225,6 +227,13 @@ async fn parse_one_file(
         }
         Err(e) => {
             warn!(target: "scan", path = %path_str, "broken book, skipping: {e}");
+            // Known book: only flip status. Replacing the row with a
+            // broken stub would wipe author/chapter_count/cover on a
+            // transient read error (file mid-copy) until the next scan.
+            if known_id.is_some() {
+                let _ = db.mark_book_status(&id, "broken").await;
+                return None;
+            }
             let now = chrono::Utc::now().timestamp();
             let stem = path
                 .file_stem()
@@ -261,20 +270,35 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
         return Ok(report);
     }
     let known = db.all_book_paths().await?;
-    let mut known_map: HashMap<String, (String, i64, i64, String)> = HashMap::new();
-    for (id, path, mtime, iv, status) in known {
-        known_map.insert(path, (id, mtime, iv, status));
+    let mut known_map: HashMap<String, (String, i64, i64, i64, String)> = HashMap::new();
+    for (id, path, mtime, size, iv, status) in known {
+        // Duplicate rows for one path: all_book_paths is newest-first,
+        // keep the first (freshest) and ignore the stale rest.
+        known_map.entry(path).or_insert((id, mtime, size, iv, status));
     }
     let mut found: Vec<PathBuf> = Vec::new();
-    for entry in WalkDir::new(dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-        let p = entry.path().to_path_buf();
-        if entry.file_type().is_file() && is_book_file(&p) {
-            found.push(p);
+    let mut walk_errors = 0usize;
+    for entry in WalkDir::new(dir).follow_links(false) {
+        match entry {
+            Ok(entry) => {
+                let p = entry.path().to_path_buf();
+                if entry.file_type().is_file() && is_book_file(&p) {
+                    found.push(p);
+                }
+            }
+            Err(e) => {
+                walk_errors += 1;
+                warn!(target: "scan", "walk error: {e}");
+            }
         }
     }
     let found_set: std::collections::HashSet<String> = found.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    if full_scan {
-        for (path, (id, _mtime, _iv, _status)) in &known_map {
+    // Vanished-marking only on a trustworthy walk: a subtree that
+    // errored (permissions, mount hiccup) or an empty result against a
+    // non-empty library means "couldn't see", not "deleted" — marking
+    // then would break the whole library until the next scan.
+    if full_scan && walk_errors == 0 && !(found.is_empty() && !known_map.is_empty()) {
+        for (path, (id, _mtime, _size, _iv, _status)) in &known_map {
             if !found_set.contains(path) {
                 // File vanished: mark broken (do not delete metadata silently).
                 let _ = db.mark_book_status(id, "broken").await;
@@ -292,7 +316,12 @@ pub async fn scan_once(db: &Database, search: &Arc<SearchIndex>, dir: &Path, dat
             // A book stuck at status=broken (e.g. marked by an old buggy
             // partial scan) is re-indexed even when its mtime is unchanged,
             // so a later full scan heals it instead of leaving it broken.
-            Some((_, old_mtime, iv, status)) => *old_mtime != mtime || *iv < INDEX_VERSION || status == "broken",
+            // Size too: mtime is second-granular and cp -p / rsync -t
+            // preserve it, so a same-mtime content swap would otherwise
+            // never re-scan.
+            Some((_, old_mtime, old_size, iv, status)) => {
+                *old_mtime != mtime || *old_size != size || *iv < INDEX_VERSION || status == "broken"
+            }
             None => true,
         };
         if !needs_index {
@@ -432,23 +461,37 @@ pub fn start_watcher(db: Database, dir: &Path) -> Result<RecommendedWatcher> {
     // running") and kills the watcher thread. Capture the runtime Handle
     // here (inside the runtime) and spawn through it instead.
     let handle = tokio::runtime::Handle::current();
+    // Debounce: a big copy fires Modify repeatedly; one scan per path
+    // per second is plenty (the periodic full scan is the backstop).
+    let mut last_enqueue: HashMap<PathBuf, std::time::Instant> = HashMap::new();
     let mut watcher = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
         let Ok(event) = res else { return };
         use notify::EventKind;
-        let relevant = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_));
-        if !relevant {
+        let removed = matches!(event.kind, EventKind::Remove(_));
+        if !removed && !matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
             return;
         }
+        let now = std::time::Instant::now();
+        last_enqueue.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
         for p in &event.paths {
-            if is_book_file(p) {
-                let db2 = db.clone();
-                let path = p.to_string_lossy().into_owned();
-                handle.spawn(async move {
-                    let payload = serde_json::json!({"path": path}).to_string();
-                    let _ = db2.enqueue_task("scan_tasks", "scan", &payload).await;
-                });
-                break;
+            if !is_book_file(p) {
+                continue;
             }
+            if last_enqueue.get(p).is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_secs(1)) {
+                continue;
+            }
+            last_enqueue.insert(p.clone(), now);
+            let db2 = db.clone();
+            // A removed file can't be partial-scanned (the path is
+            // gone); enqueue a full scan so it gets marked broken.
+            let payload = if removed {
+                "{}".to_string()
+            } else {
+                serde_json::json!({"path": p.to_string_lossy()}).to_string()
+            };
+            handle.spawn(async move {
+                let _ = db2.enqueue_task("scan_tasks", "scan", &payload).await;
+            });
         }
     })?;
     watcher.watch(dir, RecursiveMode::Recursive)?;

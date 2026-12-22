@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show, type Component } from "solid-js";
 import { api, type Source, type TestKind, type TestResult } from "../lib/api";
+import { createSeq, errMsg } from "../lib/common";
 
 const SourceTest: Component<{ sourceId: string }> = (props) => {
   const [source, setSource] = createSignal<Source | null>(null);
@@ -17,10 +18,18 @@ const SourceTest: Component<{ sourceId: string }> = (props) => {
   // 按 props.sourceId 拉书源：放 createEffect 里，换源（hash 变但组件
   // 不重挂）时重拉；以前是组件体里一次性调用，换源后还留着旧书源的
   // 标题与默认 keyword（Picker.tsx 同类问题已修）。
+  // 测试运行序号：换源/换测试类型时 invalidate，在途的旧测试结果
+  // 回来不覆盖新页面。
+  const runSeq = createSeq();
   createEffect(() => {
     const sid = props.sourceId;
+    runSeq.invalidate();
     setSource(null);
     setKeyword("");
+    setBookUrl("");
+    setChapterUrl("");
+    setResult(null);
+    setRunning(false);
     setError("");
     api.getSource(sid).then((s) => {
       if (sid !== props.sourceId) return;
@@ -29,15 +38,17 @@ const SourceTest: Component<{ sourceId: string }> = (props) => {
       // not a selector): prefill the keyword box when it is empty.
       const kw = (s.ruleSearch as Record<string, unknown> | null | undefined)?.checkKeyWord;
       if (typeof kw === "string" && kw.trim() !== "" && keyword() === "") setKeyword(kw);
-    }).catch((e) => { if (sid === props.sourceId) setError(String(e)); });
+    }).catch((e) => { if (sid === props.sourceId) setError(errMsg(e)); });
   });
 
   const run = async () => {
+    const my = runSeq.next();
+    const sid = props.sourceId;
     setRunning(true);
     setError("");
     setResult(null);
     try {
-      const r = await api.testSource(props.sourceId, {
+      const r = await api.testSource(sid, {
         kind: kind(),
         keyword: keyword() || undefined,
         book_url: bookUrl() || undefined,
@@ -46,11 +57,11 @@ const SourceTest: Component<{ sourceId: string }> = (props) => {
         page: kind() === "search" || kind() === "explore" ? page() : undefined,
         max_pages: kind() === "search" ? maxPages() : undefined,
       });
-      setResult(r);
+      if (runSeq.isCurrent(my) && sid === props.sourceId) setResult(r);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (runSeq.isCurrent(my) && sid === props.sourceId) setError(errMsg(e));
     } finally {
-      setRunning(false);
+      if (runSeq.isCurrent(my)) setRunning(false);
     }
   };
 
@@ -64,7 +75,7 @@ const SourceTest: Component<{ sourceId: string }> = (props) => {
       <Show when={error()}><p class="error">{error()}</p></Show>
 
       <div class="toolbar">
-        <select value={kind()} onChange={(e) => setKind(e.currentTarget.value as TestKind)}>
+        <select value={kind()} onChange={(e) => { setKind(e.currentTarget.value as TestKind); runSeq.invalidate(); setResult(null); setRunning(false); setError(""); }}>
           <option value="search">搜索 search</option>
           <option value="explore">发现 explore</option>
           <option value="toc">目录 toc</option>

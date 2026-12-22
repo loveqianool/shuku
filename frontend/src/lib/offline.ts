@@ -60,8 +60,18 @@ export async function downloadBook(
         const s = signal
           ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
           : AbortSignal.timeout(15000);
-        await fetch(chapterUrl(bookId, idx), { signal: s });
-        done += 1;
+        const res = await fetch(chapterUrl(bookId, idx), { signal: s });
+        // fetch 只在网络层失败时 reject，404/500 照样 resolve：不查
+        // res.ok 会把缺章也计入 done，进度 100% 实际没下全（且 SW
+        // 只缓存 200，错误响应根本没进缓存）。读完 body 再计数，
+        // 免得响应头到了、正文还没下完就报完成。
+        if (res.ok) {
+          await res.arrayBuffer();
+          done += 1;
+        } else {
+          // 释放连接，错误响应体不用读。
+          await res.body?.cancel().catch(() => {});
+        }
       } catch {
         // 取消后直接停，不再取下一章；离线/失败的章节跳过，其余继续；
         // 已缓存数以实际为准。

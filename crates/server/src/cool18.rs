@@ -46,31 +46,34 @@ pub fn parse_cool18_url(url: &str) -> Option<Cool18Ref> {
     }
 }
 
-/// Serialized requests with a random 1-2s interval, same spirit as
-/// the Pixiv throttle (no login here, but stay polite).
-async fn throttle() {
-    static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let wait = {
-        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        let slot = match *next {
-            Some(t) if t > now => t,
-            _ => now,
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as u64)
-            .unwrap_or(0);
-        *next = Some(slot + std::time::Duration::from_millis(1000 + nanos % 1001));
-        slot.duration_since(now)
-    };
-    if !wait.is_zero() {
-        tokio::time::sleep(wait).await;
+/// Board segment of a cool18 URL ("bbs4" default), for cache keys
+/// and fetch calls that only carry the thread id.
+pub fn bbs_of(url: &str) -> String {
+    match parse_cool18_url(url) {
+        Some(Cool18Ref::Thread { bbs, .. }) => bbs,
+        Some(Cool18Ref::Search { bbs, .. }) => bbs,
+        None => "bbs4".to_string(),
     }
 }
 
+/// Serialized requests with a random 1-2s interval, same spirit as
+/// the Pixiv throttle (no login here, but stay polite).
+static THROTTLE: crate::download::Throttle = crate::download::Throttle::new();
+
+async fn throttle() -> tokio::sync::MutexGuard<'static, Option<std::time::Instant>> {
+    THROTTLE
+        .wait(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0);
+            std::time::Duration::from_millis(1000 + nanos % 1001)
+        })
+        .await
+}
+
 async fn fetch_html(engine: &Engine, url: &str) -> Result<String> {
-    throttle().await;
+    let _guard = throttle().await;
     let mut headers = HashMap::new();
     headers.insert(
         "User-Agent".to_string(),
@@ -169,90 +172,67 @@ struct Followup {
     tid: String,
     subject: String,
     username: String,
-    size: u64,
 }
 
 /// Chapter follow-ups: long replies (comments report size 0).
 const FOLLOWUP_MIN_SIZE: u64 = 2000;
 
-async fn fetch_followups(engine: &Engine, bbs: &str, tid: &str) -> Vec<Followup> {
+async fn fetch_followups(engine: &Engine, bbs: &str, tid: &str) -> Result<Vec<Followup>> {
     let url = format!("https://www.cool18.com/{bbs}/index.php?app=forum&act=achildlist&tid={tid}");
-    let Ok(body) = fetch_html(engine, &url).await else {
-        return Vec::new();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return Vec::new();
-    };
-    let mut out: Vec<Followup> = v
+    let body = fetch_html(engine, &url).await?;
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|_| anyhow!("cool18 跟帖列表返回异常，续章可能没列全"))?;
+    let arr = v
         .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let size = item
-                        .get("size")
-                        .and_then(|s| s.as_str())
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    if size < FOLLOWUP_MIN_SIZE {
-                        return None;
-                    }
-                    Some(Followup {
-                        tid: item.get("tid")?.as_str()?.to_string(),
-                        subject: item.get("subject")?.as_str()?.trim().to_string(),
-                        username: item
-                            .get("username")
-                            .and_then(|u| u.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        size,
-                    })
-                })
-                .collect()
+        .ok_or_else(|| anyhow!("cool18 跟帖列表返回异常，续章可能没列全"))?;
+    let mut out: Vec<Followup> = arr
+        .iter()
+        .filter_map(|item| {
+            let size = item
+                .get("size")
+                .and_then(|s| s.as_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if size < FOLLOWUP_MIN_SIZE {
+                return None;
+            }
+            Some(Followup {
+                tid: item.get("tid")?.as_str()?.to_string(),
+                subject: item.get("subject")?.as_str()?.trim().to_string(),
+                username: item
+                    .get("username")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
         })
-        .unwrap_or_default();
+        .collect();
     // Posting order is chapter order.
     out.sort_by_key(|f| f.tid.parse::<u64>().unwrap_or(0));
-    out
+    Ok(out)
 }
 
 fn metadata_row(bbs: &str, tid: &str, title: String, author: String) -> PreviewRow {
     PreviewRow {
         url: thread_url(bbs, tid),
-        ok: true,
         title,
         author,
-        char_count: 0,
-        snippet: String::new(),
-        paragraphs: Vec::new(),
-        cached: false,
-        error: String::new(),
-        script: String::new(),
-        checked: true,
-        pixiv: None,
-        pages: Vec::new(),
-        page_count: 0,
         cool18: Some(tid.to_string()),
+        ..Default::default()
     }
 }
 
 fn loaded_row(bbs: &str, tid: &str, data: ThreadData) -> PreviewRow {
-    let char_count = data.paragraphs.iter().map(|p| p.chars().count()).sum();
     PreviewRow {
         url: thread_url(bbs, tid),
-        ok: true,
         title: data.title,
         author: data.poster,
-        char_count,
+        char_count: crate::download::paragraphs_char_count(&data.paragraphs),
         snippet: crate::download::snippet(&data.paragraphs),
         paragraphs: data.paragraphs,
-        cached: false,
-        error: String::new(),
-        script: String::new(),
-        checked: true,
-        pixiv: None,
-        pages: Vec::new(),
         page_count: 1,
         cool18: Some(tid.to_string()),
+        ..Default::default()
     }
 }
 
@@ -266,7 +246,13 @@ pub async fn resolve(engine: &Arc<Engine>, r: &Cool18Ref) -> Result<Vec<PreviewG
                     "https://www.cool18.com/{bbs}/index.php?action=search&bbsdr={bbs}&act=threadsearch&app=forum&keywords={}&submit=%E6%9F%A5%E8%AF%A2&p={page}",
                     urlencoding(keywords)
                 );
-                let html = fetch_html(engine, &url).await?;
+                let html = match fetch_html(engine, &url).await {
+                    Ok(html) => html,
+                    // A later page failing must not discard results
+                    // already collected; first page failing is fatal.
+                    Err(_) if page > 1 && !hits.is_empty() => break,
+                    Err(e) => return Err(e),
+                };
                 let page_hits = parse_search(&html);
                 let mut added = 0;
                 for hit in page_hits {
@@ -293,19 +279,32 @@ pub async fn resolve(engine: &Arc<Engine>, r: &Cool18Ref) -> Result<Vec<PreviewG
         Cool18Ref::Thread { bbs, tid } => {
             let html = fetch_html(engine, &thread_url(bbs, tid)).await?;
             let data = parse_thread(&html)?;
-            let followups = fetch_followups(engine, bbs, tid).await;
-            if followups.is_empty() {
-                return Ok(vec![PreviewGroup {
+            match fetch_followups(engine, bbs, tid).await {
+                Ok(followups) if followups.is_empty() => Ok(vec![PreviewGroup {
                     name: data.title.clone(),
                     rows: vec![loaded_row(bbs, tid, data)],
-                }]);
+                }]),
+                Ok(followups) => {
+                    let mut rows =
+                        vec![metadata_row(bbs, tid, data.title.clone(), data.poster)];
+                    for f in followups {
+                        rows.push(metadata_row(bbs, &f.tid, f.subject, f.username));
+                    }
+                    Ok(vec![PreviewGroup { name: data.title, rows }])
+                }
+                // Follow-up list failed: show the main post plus a
+                // visible warning instead of pretending it is complete.
+                Err(e) => Ok(vec![PreviewGroup {
+                    name: data.title.clone(),
+                    rows: vec![
+                        loaded_row(bbs, tid, data),
+                        PreviewRow::failed(
+                            &thread_url(bbs, tid),
+                            format!("跟帖续章列表获取失败，续章可能没列全：{e}"),
+                        ),
+                    ],
+                }]),
             }
-            let mut rows = vec![metadata_row(bbs, tid, data.title.clone(), data.poster)];
-            for f in followups {
-                let _ = f.size;
-                rows.push(metadata_row(bbs, &f.tid, f.subject, f.username));
-            }
-            Ok(vec![PreviewGroup { name: data.title, rows }])
         }
     }
 }
@@ -314,6 +313,12 @@ pub async fn resolve(engine: &Arc<Engine>, r: &Cool18Ref) -> Result<Vec<PreviewG
 pub async fn fetch_one_row(engine: &Arc<Engine>, bbs: &str, tid: &str) -> Result<PreviewRow> {
     let html = fetch_html(engine, &thread_url(bbs, tid)).await?;
     let data = parse_thread(&html)?;
+    // Populate the download cache so downloading a previewed chapter
+    // does not fetch it again.
+    crate::download::cache_put(
+        crate::download::cool18_cache_key(bbs, tid),
+        &ExtractedPage::new(data.title.clone(), data.paragraphs.clone()),
+    );
     Ok(loaded_row(bbs, tid, data))
 }
 
@@ -321,8 +326,7 @@ pub async fn fetch_one_row(engine: &Arc<Engine>, bbs: &str, tid: &str) -> Result
 pub async fn fetch_item(engine: &Engine, bbs: &str, tid: &str) -> Result<ExtractedPage> {
     let html = fetch_html(engine, &thread_url(bbs, tid)).await?;
     let data = parse_thread(&html)?;
-    let char_count = data.paragraphs.iter().map(|p| p.chars().count()).sum();
-    Ok(ExtractedPage { title: data.title, paragraphs: data.paragraphs, char_count })
+    Ok(ExtractedPage::new(data.title, data.paragraphs))
 }
 
 fn urlencoding(s: &str) -> String {

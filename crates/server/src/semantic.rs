@@ -78,10 +78,14 @@ impl SemanticStore {
         let qbytes = B64
             .decode(&file.vectors_q_b64)
             .context("decode vectors_q_b64")?;
-        if qbytes.len() != count * file.dims {
+        let total = count.checked_mul(file.dims).context("semantic.json: dims overflow")?;
+        if qbytes.len() != total {
             bail!("semantic.json: vector bytes length mismatch");
         }
-        let mut vectors = vec![0f32; count * file.dims];
+        if file.mins.iter().chain(&file.scales).any(|v| !v.is_finite()) {
+            bail!("semantic.json: non-finite min/scale");
+        }
+        let mut vectors = vec![0f32; total];
         for i in 0..count {
             let mn = file.mins[i];
             let sc = file.scales[i];
@@ -113,7 +117,7 @@ impl SemanticStore {
     /// normalized defensively (the browser sends a normalized vector, but
     /// a caller that does not must not skew results).
     pub fn search(&self, query: &[f32], top_k: usize) -> Vec<SemanticHit> {
-        if query.len() != self.dims {
+        if query.len() != self.dims || query.iter().any(|v| !v.is_finite()) {
             return Vec::new();
         }
         let qn = normalize(query);
@@ -123,8 +127,12 @@ impl SemanticStore {
             let v = &self.vectors[i * self.dims..(i + 1) * self.dims];
             scored.push((i, cosine(&qn, v)));
         }
+        let k = top_k.clamp(1, 50).min(scored.len());
+        if k < scored.len() {
+            scored.select_nth_unstable_by(k - 1, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            scored.truncate(k);
+        }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k.clamp(1, 50));
         scored
             .into_iter()
             .map(|(i, s)| {

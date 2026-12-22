@@ -19,9 +19,13 @@ use tracing::info;
 
 /// Bump when the chapter split changes: books with an older
 /// `index_version` are re-parsed (and re-chaptered) on the next scan.
-/// 5: txt splitter recognises bracketed headings ("【第一篇】…") and drops
-/// a leading 目录 listing, so anthologies re-split into their real pieces.
-pub const INDEX_VERSION: i64 = 8;
+/// 5: bracketed headings ("【第一篇】…"), leading 目录 listing kept as
+/// one chapter. 6: 目录 listing kept (second pass). 7: zero-padded
+/// numeric headings (001/002). 8: 【书名】（N）headings, empty-chapter
+/// merge, index-cluster demotion, chapter char counts. 9: bare-word
+/// headings (序/前言/…) need a boundary, short index clusters keep a
+/// unique final heading as a real chapter.
+pub const INDEX_VERSION: i64 = 9;
 
 /// Highlight `<b>` → `<em>` in a tantivy snippet (the frontend styles
 /// `<em>`; tantivy emits `<b>`).
@@ -73,19 +77,20 @@ fn escape_char(out: &mut String, c: char) {
 /// so a longer match wins over a shorter one starting at the same place.
 /// Shared by content_fragments and the per-match list (list_matches).
 fn find_occurrences(chars: &[char], term_chars: &[Vec<char>]) -> Vec<(usize, usize)> {
+    // Single pass over positions: only positions whose char starts
+    // some term do the full compare (the old per-term scan compared a
+    // slice at every position for every term).
     let mut occs: Vec<(usize, usize)> = vec![];
-    for tc in term_chars {
-        let mut i = 0;
-        while i + tc.len() <= chars.len() {
-            if chars[i..i + tc.len()] == tc[..] {
+    for i in 0..chars.len() {
+        for tc in term_chars {
+            // Overlapping occurrences count ("aa" twice in "aaa");
+            // highlighting skips past each match (highlight_window),
+            // so rendering stays non-overlapping.
+            if tc.first() == Some(&chars[i])
+                && i + tc.len() <= chars.len()
+                && chars[i..i + tc.len()] == tc[..]
+            {
                 occs.push((i, tc.len()));
-                // Advance by one, not by the term length, so overlapping
-                // occurrences count (e.g. "aa" occurs twice in "aaa").
-                // Highlighting still skips past each match (see
-                // highlight_window), so rendering stays non-overlapping.
-                i += 1;
-            } else {
-                i += 1;
             }
         }
     }
@@ -412,16 +417,15 @@ impl SearchIndex {
             schema.clone(),
         ) {
             Ok(index) => index,
-            // The on-disk index was built with an older schema (INDEX_VERSION
-            // bump, e.g. a new field): tantivy refuses to open it, so the
-            // process would die here before the boot scan could rebuild it
-            // (ff2aa11 added the `source` field and bricked startup on the
-            // deployed box). The index is fully derived data — books and
-            // chapters live in SQLite + files — so drop it and start empty;
-            // the boot scan re-indexes every book whose recorded version
-            // is stale.
-            Err(tantivy::TantivyError::SchemaError(msg)) => {
-                tracing::warn!("tantivy index schema mismatch ({msg}); rebuilding index from scratch");
+            // Older schema (ff2aa11 added `source` and bricked startup)
+            // or a corrupted index (missing meta, torn segment): the
+            // index is fully derived data — books and chapters live in
+            // SQLite + files — so drop it and start empty either way;
+            // the boot scan re-indexes every book whose recorded
+            // version is stale. A genuine IO problem (permissions,
+            // full disk) fails the rebuild too and surfaces then.
+            Err(e) => {
+                tracing::warn!("tantivy index unusable ({e}); rebuilding index from scratch");
                 clear_dir(path)?;
                 Index::open_or_create(
                     tantivy::directory::MmapDirectory::open(path)?,
@@ -429,37 +433,27 @@ impl SearchIndex {
                 )
                 .context("open tantivy index after rebuild")?
             }
-            Err(e) => return Err(e).context("open tantivy index"),
         };
-        index.tokenizers().register("jieba", JiebaTokenizer::new());
-        index.tokenizers().register("raw", tantivy::tokenizer::RawTokenizer::default());
-        let writer = index.writer_with_num_threads(threads, heap_mb * 1_000_000)?;
-        let f = fields(&schema)?;
-        Ok(Self {
-            f_book_id: f.book_id,
-            f_book_title: f.book_title,
-            f_author: f.author,
-            f_chapter_idx: f.chapter_idx,
-            f_chapter_title: f.chapter_title,
-            f_content: f.content,
-            f_pinyin: f.pinyin,
-            f_source: f.source,
-            index,
-            writer: Mutex::new(writer),
-        })
+        Self::from_index(index, &schema, threads, heap_mb)
     }
 
     #[cfg(test)]
     pub fn open_in_ram() -> Result<Self> {
         let schema = build_schema();
         let index = Index::create_in_ram(schema.clone());
+        Self::from_index(
+            index,
+            &schema,
+            crate::config::default_index_threads(),
+            crate::config::default_index_heap_mb(),
+        )
+    }
+
+    fn from_index(index: Index, schema: &Schema, threads: usize, heap_mb: usize) -> Result<Self> {
         index.tokenizers().register("jieba", JiebaTokenizer::new());
         index.tokenizers().register("raw", tantivy::tokenizer::RawTokenizer::default());
-        let writer = index.writer_with_num_threads(
-            crate::config::default_index_threads(),
-            crate::config::default_index_heap_mb() * 1_000_000,
-        )?;
-        let f = fields(&schema)?;
+        let writer = index.writer_with_num_threads(threads, heap_mb * 1_000_000)?;
+        let f = fields(schema)?;
         Ok(Self {
             f_book_id: f.book_id,
             f_book_title: f.book_title,
@@ -511,21 +505,30 @@ impl SearchIndex {
         let mut w = self.writer.lock().map_err(|e| anyhow::anyhow!("index writer lock poisoned: {e}"))?;
         let book_pinyin = format!("{} {}", pinyin_text(book_title), pinyin_text(author));
         let mut n = 0;
-        for (idx, title, content) in chapters.iter().map(|(i, t, c)| (*i, t, c)) {
-            let pinyin = format!("{book_pinyin} {}", pinyin_text(title));
-            w.add_document(doc!(
-                self.f_book_id => book_id_num,
-                self.f_book_title => book_title,
-                self.f_author => author,
-                self.f_chapter_idx => idx as u64,
-                self.f_chapter_title => title.as_str(),
-                self.f_content => content.as_str(),
-                self.f_pinyin => pinyin.as_str(),
-                self.f_source => source,
-            ))?;
-            n += 1;
+        let result = (|| -> Result<()> {
+            for (idx, title, content) in chapters.iter().map(|(i, t, c)| (*i, t, c)) {
+                let pinyin = format!("{book_pinyin} {}", pinyin_text(title));
+                w.add_document(doc!(
+                    self.f_book_id => book_id_num,
+                    self.f_book_title => book_title,
+                    self.f_author => author,
+                    self.f_chapter_idx => idx as u64,
+                    self.f_chapter_title => title.as_str(),
+                    self.f_content => content.as_str(),
+                    self.f_pinyin => pinyin.as_str(),
+                    self.f_source => source,
+                ))?;
+                n += 1;
+            }
+            w.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // Without rollback the half-added docs stay in the writer
+            // and the next successful commit publishes them.
+            let _ = w.rollback();
+            return Err(e);
         }
-        w.commit()?;
         info!(target: "search", book_id = book_id_num, chapters = n, "appended chapters");
         Ok(n)
     }
@@ -533,8 +536,10 @@ impl SearchIndex {
     /// Drop the whole index (rebuild path). Blocking call.
     pub fn delete_all(&self) -> Result<()> {
         let mut w = self.writer.lock().map_err(|e| anyhow::anyhow!("index writer lock poisoned: {e}"))?;
-        w.delete_all_documents()?;
-        w.commit()?;
+        if let Err(e) = w.delete_all_documents().and_then(|_| w.commit()) {
+            let _ = w.rollback();
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -542,7 +547,10 @@ impl SearchIndex {
     pub fn delete_book(&self, book_id_num: u64) -> Result<()> {
         let mut w = self.writer.lock().map_err(|e| anyhow::anyhow!("index writer lock poisoned: {e}"))?;
         w.delete_term(Term::from_field_u64(self.f_book_id, book_id_num));
-        w.commit()?;
+        if let Err(e) = w.commit() {
+            let _ = w.rollback();
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -580,6 +588,21 @@ impl SearchIndex {
         include_pinyin: bool,
     ) -> Result<Vec<usize>> {
         let mut w = self.writer.lock().map_err(|e| anyhow::anyhow!("index writer lock poisoned: {e}"))?;
+        let result = self.index_books_locked(&mut w, books, include_pinyin);
+        if result.is_err() {
+            // Roll back the pending deletes/adds: otherwise the next
+            // successful commit publishes this half-finished batch.
+            let _ = w.rollback();
+        }
+        result
+    }
+
+    fn index_books_locked(
+        &self,
+        w: &mut IndexWriter,
+        books: &[(u64, String, String, String, Vec<(String, String)>)],
+        include_pinyin: bool,
+    ) -> Result<Vec<usize>> {
         for (id, _, _, _, _) in books {
             w.delete_term(Term::from_field_u64(self.f_book_id, *id));
         }
@@ -682,47 +705,32 @@ impl SearchIndex {
         };
         let mut collectors = MultiCollector::new();
         let top_docs_handle =
-            collectors.add_collector(TopDocs::with_limit(limit + offset).and_offset(offset).order_by_score());
+            collectors.add_collector(TopDocs::with_limit(limit).and_offset(offset).order_by_score());
         let count_handle = collectors.add_collector(Count);
         let mut multi_fruit = searcher.search(&*query, &collectors)?;
         let top_docs = top_docs_handle.extract(&mut multi_fruit);
         let total = count_handle.extract(&mut multi_fruit);
         let mut snippet_gen = SnippetGenerator::create(&searcher, &*query, self.f_content)?;
         snippet_gen.set_max_num_chars(400);
-        // Fallback generators (title / book / pinyin) are created lazily:
-        // most hits match in the content, so building all four up front
-        // wastes a tokenizer+highlighter setup on every search.
-        let mut title_snippet_gen: Option<SnippetGenerator> = None;
-        let mut book_snippet_gen: Option<SnippetGenerator> = None;
-        let mut pinyin_snippet_gen: Option<SnippetGenerator> = None;
+        // Fallback generators (chapter title / book title / pinyin) are
+        // created lazily: most hits match in the content, so building
+        // all four up front wastes a tokenizer+highlighter setup.
+        let mut fallback_gens: [Option<SnippetGenerator>; 3] = [None, None, None];
+        let fallback_fields = [self.f_chapter_title, self.f_book_title, self.f_pinyin];
         let mut hits = Vec::new();
         for (score, addr) in top_docs {
             let doc: TantivyDocument = searcher.doc(addr)?;
             let bid = doc.get_first(self.f_book_id).and_then(|v| v.as_u64()).unwrap_or(0);
             let mut snippet = em_html(&snippet_gen.snippet_from_doc(&doc).to_html());
-            if snippet.is_empty() {
-                // Match was in the title/author, not the body: highlight there.
-                if title_snippet_gen.is_none() {
-                    title_snippet_gen = SnippetGenerator::create(&searcher, &*query, self.f_chapter_title).ok().map(|mut g| { g.set_max_num_chars(120); g });
+            // Match was in a title/author/pinyin, not the body.
+            for (gen, field) in fallback_gens.iter_mut().zip(fallback_fields) {
+                if !snippet.is_empty() {
+                    break;
                 }
-                if let Some(g) = title_snippet_gen.as_mut() {
-                    snippet = em_html(&g.snippet_from_doc(&doc).to_html());
+                if gen.is_none() {
+                    *gen = SnippetGenerator::create(&searcher, &*query, field).ok().map(|mut g| { g.set_max_num_chars(120); g });
                 }
-            }
-            if snippet.is_empty() {
-                if book_snippet_gen.is_none() {
-                    book_snippet_gen = SnippetGenerator::create(&searcher, &*query, self.f_book_title).ok().map(|mut g| { g.set_max_num_chars(120); g });
-                }
-                if let Some(g) = book_snippet_gen.as_mut() {
-                    snippet = em_html(&g.snippet_from_doc(&doc).to_html());
-                }
-            }
-            if snippet.is_empty() {
-                // Match was only via pinyin: show the matched pinyin.
-                if pinyin_snippet_gen.is_none() {
-                    pinyin_snippet_gen = SnippetGenerator::create(&searcher, &*query, self.f_pinyin).ok().map(|mut g| { g.set_max_num_chars(120); g });
-                }
-                if let Some(g) = pinyin_snippet_gen.as_mut() {
+                if let Some(g) = gen.as_mut() {
                     snippet = em_html(&g.snippet_from_doc(&doc).to_html());
                 }
             }
@@ -770,25 +778,33 @@ impl SearchIndex {
         );
         parser.set_conjunction_by_default();
         let query = parse_query_with_pinyin(&parser, query_str)?;
-        // Ask for more docs than the limit: several chapters of one book
-        // can occupy the top slots, and we dedupe by book below.
-        let top_docs = searcher.search(
-            &*query,
-            &TopDocs::with_limit(limit.saturating_mul(4).max(limit)).order_by_score(),
-        )?;
-        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut out: Vec<u64> = Vec::new();
-        for (_score, addr) in top_docs {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            let bid = doc.get_first(self.f_book_id).and_then(|v| v.as_u64()).unwrap_or(0);
-            if bid != 0 && seen.insert(bid) {
-                out.push(bid);
-                if out.len() >= limit {
-                    break;
+        // Every chapter doc carries title/pinyin, so one big book can
+        // fill a fixed limit*4 window and crowd out other matches.
+        // Grow the window until enough distinct books or docs run out.
+        let mut fetch = limit.saturating_mul(4).max(limit).max(1);
+        loop {
+            let top_docs = searcher.search(
+                &*query,
+                &TopDocs::with_limit(fetch).order_by_score(),
+            )?;
+            let exhausted = top_docs.len() < fetch;
+            let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut out: Vec<u64> = Vec::new();
+            for (_score, addr) in top_docs {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                let bid = doc.get_first(self.f_book_id).and_then(|v| v.as_u64()).unwrap_or(0);
+                if bid != 0 && seen.insert(bid) {
+                    out.push(bid);
+                    if out.len() >= limit {
+                        break;
+                    }
                 }
             }
+            if out.len() >= limit || exhausted {
+                return Ok(out);
+            }
+            fetch = fetch.saturating_mul(4);
         }
-        Ok(out)
     }
 
     /// Every literal occurrence of `query_str` in one book, in document
@@ -1108,6 +1124,36 @@ mod tests {
         // "武林高手" only occurs in book 2's chapter content, not in a
         // title/author, so the book filter must not match it.
         assert!(idx.search_book_ids("武林高手", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_pagination_does_not_overlap() {
+        let idx = SearchIndex::open_in_ram().unwrap();
+        let chapters: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("第{}章", i + 1), "江湖夜雨十年灯".to_string()))
+            .collect();
+        idx.index_book(1, "武林沉沦", "佚名", "local", &chapters).unwrap();
+        let (page1, total) = idx.search("江湖", None, None, 3, 0).unwrap();
+        let (page2, _) = idx.search("江湖", None, None, 3, 3).unwrap();
+        assert_eq!(total, 10);
+        assert_eq!(page1.len(), 3);
+        assert_eq!(page2.len(), 3);
+        let ids1: Vec<i64> = page1.iter().map(|h| h.chapter_idx).collect();
+        assert!(page2.iter().all(|h| !ids1.contains(&h.chapter_idx)), "pages must not overlap");
+    }
+
+    #[test]
+    fn search_book_ids_not_crowded_out_by_big_book() {
+        let idx = SearchIndex::open_in_ram().unwrap();
+        // One book with 50 chapters matching the title query, plus a
+        // second matching book: limit*4 docs would be all book 1.
+        let chapters: Vec<(String, String)> = (0..50)
+            .map(|i| (format!("第{}章", i + 1), "内容".to_string()))
+            .collect();
+        idx.index_book(1, "武林沉沦", "佚名", "local", &chapters).unwrap();
+        idx.index_book(2, "武林外史", "古龙", "local", &[("第一章".into(), "内容".into())]).unwrap();
+        let ids = idx.search_book_ids("武林", 10).unwrap();
+        assert!(ids.contains(&1) && ids.contains(&2), "ids: {ids:?}");
     }
 
     #[test]

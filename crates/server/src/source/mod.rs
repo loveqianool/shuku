@@ -125,6 +125,7 @@ pub fn get_selector(s: &str) -> Result<Arc<Selector>> {
         return Ok(v.clone());
     }
     let sel = Arc::new(Selector::parse(s).map_err(|e| anyhow!("invalid selector {s:?}: {e:?}"))?);
+    if cache.len() >= 4096 { cache.clear(); }
     cache.insert(s.to_string(), sel.clone());
     Ok(sel)
 }
@@ -135,6 +136,7 @@ pub fn get_regex(s: &str) -> Result<Arc<Regex>> {
         return Ok(v.clone());
     }
     let re = Arc::new(Regex::new(s).map_err(|e| anyhow!("invalid regex {s:?}: {e}"))?);
+    if cache.len() >= 4096 { cache.clear(); }
     cache.insert(s.to_string(), re.clone());
     Ok(re)
 }
@@ -424,6 +426,10 @@ fn run_js_inner(script: &str, input: &str, vars: &[(&str, &str)], js_lib: &str, 
         let rt = rquickjs::Runtime::new().context("create js runtime")?;
         rt.set_memory_limit(JS_MEMORY_LIMIT);
         rt.set_max_stack_size(256 * 1024);
+        // Compiling a pathological script can itself take unbounded
+        // time; the interrupt handler enforces the caller's timeout.
+        let deadline = std::time::Instant::now() + timeout;
+        rt.set_interrupt_handler(Some(Box::new(move || std::time::Instant::now() > deadline)));
         let ctx = rquickjs::Context::full(&rt).context("create js context")?;
         ctx.with(|ctx| {
             let code = format!("new Function({})", serde_json::to_string(script)?);
@@ -457,6 +463,80 @@ fn run_js_inner(script: &str, input: &str, vars: &[(&str, &str)], js_lib: &str, 
         "(typeof __out === 'object' && __out !== null) ? JSON.stringify(__out) : String(__out === undefined ? result : __out)",
     )
     .map_err(|e| anyhow!("js exec: {e}"))
+}
+
+/// Run one script over many inputs in ONE QuickJS runtime (jsLib +
+/// helpers compiled once). Per-value runtime creation made a 1000-
+/// chapter TOC with formatJs/@js: an order of magnitude slower.
+/// `preludes[i]` is extra setup for input i (may be empty). Semantics
+/// match run_js_ext per input: completion value, else mutated
+/// `result`, `return`-style scripts via a function wrapper.
+fn run_js_batch(script: &str, inputs: &[String], preludes: &[String], js_lib: &str, base: &str, timeout: Duration) -> Result<Vec<String>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if inputs.len() == 1 {
+        let prelude = preludes.first().map(|s| s.as_str()).unwrap_or("");
+        return Ok(vec![run_js_ext(script, &inputs[0], js_lib, base, prelude, timeout)?]);
+    }
+    let lib_setup = format!("{js_lib} {JS_HELPERS}");
+    let code = format!(
+        "(function(){{ {lib_setup} var __script = {}; var __inputs = {}; var __preludes = {}; var __base = {}; var __lib = {}; var __outs = []; \
+         for (var __i = 0; __i < __inputs.length; __i++) {{ __outs.push((function() {{ \
+           let result = __inputs[__i]; let input = result; let src = result; \
+           let base_url = __base; let baseUrl = base_url; let url = base_url; \
+           let __out; try {{ __out = eval(__preludes[__i] + '\\n' + __script); }} catch(e) {{ \
+             if (String(e).indexOf('return') !== -1) {{ \
+               __out = (new Function('result','input','src','base_url','baseUrl','url', __lib + '\\n' + __preludes[__i] + '\\n' + __script))(result, input, src, base_url, baseUrl, url); \
+             }} else {{ throw e; }} }} \
+           return (typeof __out === 'object' && __out !== null) ? JSON.stringify(__out) : String(__out === undefined ? result : __out); \
+         }})()); }} return JSON.stringify(__outs); }})()",
+        serde_json::to_string(script)?,
+        serde_json::to_string(inputs)?,
+        serde_json::to_string(preludes)?,
+        serde_json::to_string(base)?,
+        serde_json::to_string(&lib_setup)?,
+    );
+    // Batch deadline scales with input count but stays bounded.
+    let total_timeout = timeout.saturating_mul((inputs.len() as u32).min(20));
+    let out = eval_js_with_setup("", &code, total_timeout, "JS_ERROR:", "__out")
+        .map_err(|e| anyhow!("js exec: {e}"))?;
+    // eval_js_with_setup wraps as eval(code): code is an IIFE whose
+    // completion value is the JSON array string.
+    let vals: Vec<String> = serde_json::from_str(&out).map_err(|e| anyhow!("js batch result: {e}"))?;
+    if vals.len() != inputs.len() {
+        return Err(anyhow!("js batch result length mismatch"));
+    }
+    Ok(vals)
+}
+
+/// Shared `##regex##repl` + `@js:` post-processing for the HTML and
+/// JSON rule evaluators (was spelled out in both).
+fn apply_rule_postprocess(
+    vals: Vec<String>,
+    regex: Option<&str>,
+    replacement: Option<&str>,
+    post_js: Option<&str>,
+    js_lib: &str,
+    js_out: &mut Vec<String>,
+    base: &Url,
+) -> Result<Vec<String>> {
+    let vals = if let Some(pat) = regex {
+        let re = get_regex(pat)?;
+        let repl = replacement.unwrap_or("");
+        vals.into_iter().map(|v| re.replace_all(&v, repl).into_owned()).collect()
+    } else {
+        vals
+    };
+    match post_js {
+        Some(js) => {
+            let preludes = vec![String::new(); vals.len()];
+            let out = run_js_batch(js, &vals, &preludes, js_lib, base.as_str(), JS_TIMEOUT)?;
+            js_out.extend(out.iter().cloned());
+            Ok(out)
+        }
+        None => Ok(vals),
+    }
 }
 
 /// Pure-JS helpers available to every rule script (Reader Next JS doc):
@@ -503,29 +583,72 @@ pub struct RequestSpec {
 /// Render `{key}` / `{{key}}` / `{page}` / `{{page}}` placeholders, then any
 /// remaining `{{expr}}` as JS (`key`, `page`, `result` bound to the keyword).
 /// Double-brace forms are replaced first: `{{key}}` contains `{key}`.
+/// Single-pass `{{...}}` rendering: only the original template is
+/// scanned, substituted values are never re-scanned. (The old
+/// replace-in-a-loop version re-evaluated `{{...}}` appearing inside
+/// a JS result or field value — an unbounded loop spawning a fresh
+/// QuickJS runtime per iteration.) Expression count and output size
+/// are capped as well.
+fn render_double_brace(
+    template: &str,
+    plain: &dyn Fn(&str) -> String,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    eval: &dyn Fn(&str) -> Result<String>,
+) -> Result<String> {
+    const MAX_EXPRS: usize = 32;
+    const MAX_OUT: usize = 1_000_000;
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut exprs = 0usize;
+    loop {
+        let Some(start) = rest.find("{{") else {
+            out.push_str(&plain(rest));
+            break;
+        };
+        out.push_str(&plain(&rest[..start]));
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&plain(&rest[start..]));
+            break;
+        };
+        let expr = after[..end].trim();
+        if expr.is_empty() {
+            out.push_str(&plain(&rest[start..]));
+            break;
+        }
+        exprs += 1;
+        if exprs > MAX_EXPRS {
+            return Err(anyhow!("too many {{{{...}}}} expressions in template (>{MAX_EXPRS})"));
+        }
+        let val = match lookup(expr) {
+            Some(v) => v,
+            None => eval(expr)?,
+        };
+        out.push_str(&val);
+        if out.len() > MAX_OUT {
+            return Err(anyhow!("rendered template too large (>{MAX_OUT} bytes)"));
+        }
+        rest = &after[end + 2..];
+    }
+    Ok(out)
+}
+
 fn render_template(template: &str, keyword: &str, page: i64, js_lib: &str) -> Result<String> {
     let encoded = urlencode(keyword, false);
     let page_s = page.to_string();
-    let mut out = template
-        .replace("{{key}}", &encoded)
-        .replace("{{keyword}}", &encoded)
-        .replace("{{page}}", &page_s)
-        .replace("{key}", &encoded)
-        .replace("{keyword}", &encoded)
-        .replace("{page}", &page_s);
-    loop {
-        let Some(start) = out.find("{{") else { break };
-        let Some(end_rel) = out[start + 2..].find("}}") else { break };
-        let end = start + 2 + end_rel;
-        let expr = out[start + 2..end].trim().to_string();
-        if expr.is_empty() {
-            break;
-        }
-        let val = run_js_vars(&expr, keyword, &[("key", keyword), ("page", &page_s)], js_lib, JS_TIMEOUT)
-            .map_err(|e| anyhow!("js in url template {{{{{expr}}}}}: {e}"))?;
-        out.replace_range(start..end + 2, &val);
-    }
-    Ok(out)
+    render_double_brace(
+        template,
+        &|seg| seg.replace("{key}", &encoded).replace("{keyword}", &encoded).replace("{page}", &page_s),
+        &|expr| match expr {
+            "key" | "keyword" => Some(encoded.clone()),
+            "page" => Some(page_s.clone()),
+            _ => None,
+        },
+        &|expr| {
+            run_js_vars(expr, keyword, &[("key", keyword), ("page", &page_s)], js_lib, JS_TIMEOUT)
+                .map_err(|e| anyhow!("js in url template {{{{{expr}}}}}: {e}"))
+        },
+    )
 }
 
 pub fn parse_request_rule(template: &str, base: &Url, keyword: &str, page: i64, js_lib: &str) -> Result<RequestSpec> {
@@ -763,20 +886,6 @@ fn eval_rule_str(node: &Node, rule: &str, js_lib: &str, js_out: &mut Vec<String>
             Ok(vals)
         }
     };
-    let mut apply_post_js = |vals: Vec<String>| -> Result<Vec<String>> {
-        match post_js {
-            Some(js) => {
-                let mut out = Vec::new();
-                for v in vals {
-                    let r = run_js_ext(js, &v, js_lib, base.as_str(), "", JS_TIMEOUT)?;
-                    js_out.push(r.clone());
-                    out.push(r);
-                }
-                Ok(out)
-            }
-            None => Ok(vals),
-        }
-    };
     // `js:` / `<js>...</js>` is the whole rule: no @js: postfix inside.
     if is_js_rule {
         let js = strip_js_wrapper(core);
@@ -808,13 +917,7 @@ fn eval_rule_str(node: &Node, rule: &str, js_lib: &str, js_out: &mut Vec<String>
         }];
         for seg in &r.chain {
             let sel = get_selector(seg)?;
-            let mut next: Vec<Node> = Vec::new();
-            for n in &nodes {
-                for el in n.select(&sel) {
-                    next.push(Node::El(el));
-                }
-            }
-            nodes = next;
+            nodes = expand_chain(&nodes, &sel);
             if nodes.is_empty() {
                 return Ok(vec![]);
             }
@@ -833,12 +936,13 @@ fn eval_rule_str(node: &Node, rule: &str, js_lib: &str, js_out: &mut Vec<String>
         }
         out
     };
-    apply_post_js(apply_re(vals)?)
+    apply_rule_postprocess(vals, regex, replacement, post_js, js_lib, js_out, base)
 }
 
 /// Split a rule string into (core, regex, replacement) on `##`.
 fn split_rule_parts(s: &str) -> (&str, Option<&str>, Option<&str>) {
-    let mut parts = s.split("##");
+    // splitn(3): the replacement itself may contain `##` (was dropped).
+    let mut parts = s.splitn(3, "##");
     (parts.next().unwrap_or(""), parts.next(), parts.next())
 }
 
@@ -874,6 +978,25 @@ fn eval_xpath_strs(node: &Node, expr: &str) -> Result<Vec<String>> {
 /// Resolve a list/content rule to scope nodes: CSS chain (default) or
 /// XPath (`@xpath:` / `/...`). A `##regex##` suffix is ignored here —
 /// it only applies to string-valued rules.
+/// Expand one CSS chain segment, deduping elements (ancestor and
+/// descendant parents both matching produced duplicate nodes, and
+/// deep nesting multiplied them combinatorially).
+fn expand_chain<'a>(nodes: &[Node<'a>], sel: &Selector) -> Vec<Node<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = Vec::new();
+    for n in nodes {
+        for el in n.select(sel) {
+            if seen.insert(el.id()) {
+                next.push(Node::El(el));
+                if next.len() >= 100_000 {
+                    return next;
+                }
+            }
+        }
+    }
+    next
+}
+
 fn resolve_nodes<'a>(doc: &'a Html, rule: &str) -> Result<Vec<Node<'a>>> {
     let core = split_rule_parts(rule.trim()).0;
     if core.starts_with("@json:") || core.starts_with('$') {
@@ -894,13 +1017,7 @@ fn resolve_nodes<'a>(doc: &'a Html, rule: &str) -> Result<Vec<Node<'a>>> {
     let mut nodes: Vec<Node> = vec![Node::Root(doc)];
     for seg in &parsed.chain {
         let sel = get_selector(seg)?;
-        let mut next = Vec::new();
-        for n in &nodes {
-            for el in n.select(&sel) {
-                next.push(Node::El(el));
-            }
-        }
-        nodes = next;
+        nodes = expand_chain(&nodes, &sel);
     }
     Ok(nodes)
 }
@@ -1248,6 +1365,7 @@ pub fn extract_toc_page(html: &str, rule: &Value, base: &Url, js_lib: &str) -> R
                 }
             }
         }
+        apply_format_js_batch(&mut chapters, rule, js_lib, base, &mut js_out)?;
         if reverse {
             chapters.reverse();
         }
@@ -1263,28 +1381,35 @@ pub fn extract_toc_page(html: &str, rule: &Value, base: &Url, js_lib: &str) -> R
     Ok((chapters, next, js_out))
 }
 
-/// Run ruleToc.formatJs on one chapter title (index is 1-based within
-/// the page). Bindings: `index`, `title`, `chapter` ({name, url} object),
-/// plus the usual `input` / `result` (= title). An empty result keeps
-/// the original title.
-fn apply_format_js(name: &str, url: &str, index: usize, rule: &Value, js_lib: &str, base: &Url, js_out: &mut Vec<String>) -> Result<String> {
+/// Run ruleToc.formatJs over a whole TOC page in one JS runtime
+/// (index is 1-based within the page). Bindings: `index`, `title`,
+/// `chapter` ({name, url} object), plus `input` / `result` (= title).
+/// An empty result keeps the original title.
+fn apply_format_js_batch(chapters: &mut [ChapterHit], rule: &Value, js_lib: &str, base: &Url, js_out: &mut Vec<String>) -> Result<()> {
     let Some(Value::String(script)) = sub_rule(rule, "formatJs") else {
-        return Ok(name.to_string());
+        return Ok(());
     };
-    if script.trim().is_empty() {
-        return Ok(name.to_string());
+    if script.trim().is_empty() || chapters.is_empty() {
+        return Ok(());
     }
-    let chapter_json = serde_json::json!({"name": name, "url": url}).to_string();
-    let prelude = format!(
-        "let index = {}; let title = {}; let chapter = {};",
-        index,
-        serde_json::to_string(name).unwrap_or_default(),
-        chapter_json,
-    );
-    let out = run_js_ext(strip_js_wrapper(script), name, js_lib, base.as_str(), &prelude, JS_TIMEOUT)?;
-    js_out.push(out.clone());
-    let out = out.trim().to_string();
-    Ok(if out.is_empty() { name.to_string() } else { out })
+    let inputs: Vec<String> = chapters.iter().map(|c| c.name.clone()).collect();
+    let preludes: Vec<String> = chapters.iter().enumerate().map(|(i, c)| {
+        format!(
+            "let index = {}; let title = {}; let chapter = {};",
+            i + 1,
+            serde_json::to_string(&c.name).unwrap_or_default(),
+            serde_json::json!({"name": c.name, "url": c.url}),
+        )
+    }).collect();
+    let outs = run_js_batch(strip_js_wrapper(script), &inputs, &preludes, js_lib, base.as_str(), JS_TIMEOUT)?;
+    for (c, out) in chapters.iter_mut().zip(outs) {
+        js_out.push(out.clone());
+        let out = out.trim().to_string();
+        if !out.is_empty() {
+            c.name = out;
+        }
+    }
+    Ok(())
 }
 
 /// Shared tail of chapter extraction: empty URL falls back to a
@@ -1296,8 +1421,8 @@ fn finish_chapter_hit(name: &str, url: &str, is_volume: bool, is_vip: bool, is_p
         url = if is_volume { format!("volume://{index}") } else { page_url.to_string() };
     }
     let url = resolve_url(base, &url);
-    let name = apply_format_js(name, &url, index, rule, js_lib, base, js_out)?;
-    Ok(ChapterHit { name, url, is_volume, is_vip, is_pay })
+    let _ = (rule, js_lib, js_out);
+    Ok(ChapterHit { name: name.to_string(), url, is_volume, is_vip, is_pay })
 }
 
 fn chapter_hit_from_html(node: &Node, rule: &Value, base: &Url, page_url: &str, index: usize, js_lib: &str, js_out: &mut Vec<String>) -> Result<Option<ChapterHit>> {
@@ -1407,8 +1532,8 @@ pub fn extract_content_page(html: &str, rule: &Value, base: &Url, js_lib: &str) 
             html_owned = std::borrow::Cow::Owned(out);
         }
     }
-    let doc = Html::parse_document(&html_owned);
     // JSON chapter APIs: {"content": "..."} or {"data": {"content": ...}}.
+    // Checked before parsing as HTML (was: full DOM parse, then discard).
     if looks_like_json(&html_owned) {
         let json: Value = serde_json::from_str(html_owned.trim())
             .map_err(|e| anyhow!("response looks like JSON but failed to parse: {e}"))?;
@@ -1416,6 +1541,7 @@ pub fn extract_content_page(html: &str, rule: &Value, base: &Url, js_lib: &str) 
         js_out.append(&mut js_out2);
         return Ok((paras, next, js_out));
     }
+    let doc = Html::parse_document(&html_owned);
     let mut js_out2 = Vec::new();
     let content_rule = sub_rule(rule, "content").cloned().unwrap_or_else(|| rule.clone());
     let mut paras: Vec<Paragraph> = Vec::new();
@@ -1436,10 +1562,29 @@ pub fn extract_content_page(html: &str, rule: &Value, base: &Url, js_lib: &str) 
             // CSS chain or XPath: resolve content elements, then walk each
             // in document order (text runs -> paragraphs, <img> -> {img}).
             let (core, regex, replacement) = split_rule_parts(s);
+            // Honor an explicit @text/@html suffix (was ignored: every
+            // content rule walked the DOM). @text = plain text lines,
+            // @html = re-parse the inner HTML fragment.
+            let attr = parse_rule_str(core).attr;
             let nodes = resolve_nodes(&doc, core)?;
             for n in nodes {
                 if let Node::El(el) = n {
-                    paras.extend(paragraphs_in_block(el, base));
+                    match attr.as_deref() {
+                        Some("text") => {
+                            let text = el.text().collect::<Vec<_>>().join("");
+                            for line in text.lines() {
+                                let t = line.trim();
+                                if !t.is_empty() {
+                                    paras.push(Paragraph { text: Some(t.to_string()), img: None });
+                                }
+                            }
+                        }
+                        Some("html") => {
+                            let frag = Html::parse_fragment(&el.inner_html());
+                            paras.extend(paragraphs_in_block(frag.root_element(), base));
+                        }
+                        _ => paras.extend(paragraphs_in_block(el, base)),
+                    }
                 }
             }
             // Optional regex post-processing on joined text.
@@ -1515,7 +1660,7 @@ fn eval_json_rule(item: &Value, rule: &str, js_lib: &str, js_out: &mut Vec<Strin
             None => (core, None),
         }
     };
-    let mut vals: Vec<String> = if is_js_rule {
+    let vals: Vec<String> = if is_js_rule {
         let js = strip_js_wrapper(core);
         let input = crate::jsonpath::value_to_string(item);
         let out = run_js_ext(js, &input, js_lib, base.as_str(), "", JS_TIMEOUT)?;
@@ -1541,21 +1686,7 @@ fn eval_json_rule(item: &Value, rule: &str, js_lib: &str, js_out: &mut Vec<Strin
     } else {
         return Err(anyhow!("unsupported JSON rule {core:?} (use @json:$.path, $.path, a field name, a {{{{...}}}} template, or js:)"));
     };
-    if let Some(pat) = regex {
-        let re = get_regex(pat)?;
-        let repl = replacement.unwrap_or("");
-        vals = vals.into_iter().map(|v| re.replace_all(&v, repl).into_owned()).collect();
-    }
-    if let Some(js) = post_js {
-        let mut out = Vec::new();
-        for v in vals {
-            let r = run_js_ext(js, &v, js_lib, base.as_str(), "", JS_TIMEOUT)?;
-            js_out.push(r.clone());
-            out.push(r);
-        }
-        vals = out;
-    }
-    Ok(vals)
+    apply_rule_postprocess(vals, regex, replacement, post_js, js_lib, js_out, base)
 }
 
 /// Render a `{{...}}` template against a JSON item (e.g. a bookUrl of
@@ -1563,16 +1694,6 @@ fn eval_json_rule(item: &Value, rule: &str, js_lib: &str, js_out: &mut Vec<Strin
 /// top-level field; anything else runs as JS with the item's top-level
 /// fields bound as variables (valid identifiers only).
 fn render_item_template(template: &str, item: &Value, js_lib: &str, base: &Url) -> Result<String> {
-    let mut out = template.to_string();
-    if let Some(obj) = item.as_object() {
-        for (k, v) in obj {
-            out = out.replace(&format!("{{{{{k}}}}}"), &crate::jsonpath::value_to_string(v));
-        }
-    }
-    // Hoisted out of the {{...}} loop: the variable bindings and the
-    // prelude depend only on the item, not on the expression being
-    // rendered. (Was rebuilt — including a QuickJS prelude string — on
-    // every iteration.)
     let vars: Vec<(String, String)> = item
         .as_object()
         .map(|o| {
@@ -1591,19 +1712,15 @@ fn render_item_template(template: &str, item: &Value, js_lib: &str, base: &Url) 
         .map(|(k, v)| format!("let {} = {};", k, serde_json::to_string(v).unwrap_or_default()))
         .collect();
     let input = crate::jsonpath::value_to_string(item);
-    loop {
-        let Some(start) = out.find("{{") else { break };
-        let Some(end_rel) = out[start + 2..].find("}}") else { break };
-        let end = start + 2 + end_rel;
-        let expr = out[start + 2..end].trim().to_string();
-        if expr.is_empty() {
-            break;
-        }
-        let val = run_js_ext(&expr, &input, js_lib, base.as_str(), &prelude, JS_TIMEOUT)
-            .map_err(|e| anyhow!("js in json template {{{{{expr}}}}}: {e}"))?;
-        out.replace_range(start..end + 2, &val);
-    }
-    Ok(out)
+    render_double_brace(
+        template,
+        &|seg| seg.to_string(),
+        &|expr| item.as_object().and_then(|o| o.get(expr)).map(crate::jsonpath::value_to_string),
+        &|expr| {
+            run_js_ext(expr, &input, js_lib, base.as_str(), &prelude, JS_TIMEOUT)
+                .map_err(|e| anyhow!("js in json template {{{{{expr}}}}}: {e}"))
+        },
+    )
 }
 
 fn eval_json_rule_first(item: &Value, rule: &Value, js_lib: &str, js_out: &mut Vec<String>, base: &Url) -> Result<String> {
@@ -1705,6 +1822,7 @@ fn extract_toc_page_json(json: &Value, rule: &Value, base: &Url, js_lib: &str) -
                     chapters.push(c);
                 }
             }
+            apply_format_js_batch(&mut chapters, rule, js_lib, base, &mut js_out)?;
             if reverse {
                 chapters.reverse();
             }
@@ -1724,6 +1842,9 @@ fn extract_toc_page_json(json: &Value, rule: &Value, base: &Url, js_lib: &str) -
                 }
             }
         },
+    }
+    if !matches!(&list_rule, Value::String(_)) {
+        apply_format_js_batch(&mut chapters, rule, js_lib, base, &mut js_out)?;
     }
     let next = match sub_rule(rule, "nextTocUrl") {
         Some(r) => resolve_url(base, &eval_json_rule_first(json, r, js_lib, &mut js_out, base)?),
@@ -1778,7 +1899,7 @@ impl HttpPool {
             .unwrap_or("")
             .to_string();
         let key = format!("{host}|{}|{}", source.id, source.enabled_cookie_jar);
-        if let Some(c) = self.clients.read().unwrap().get(&key) {
+        if let Some(c) = crate::rw_read_or_poisoned(&self.clients).get(&key) {
             return Ok(c.clone());
         }
         let mut b = reqwest::Client::builder()
@@ -1793,7 +1914,14 @@ impl HttpPool {
             }
         }
         let client = b.build().context("build http client")?;
-        self.clients.write().unwrap().insert(key, client.clone());
+        let mut clients = crate::rw_write_or_poisoned(&self.clients);
+        if clients.len() >= 512 && !clients.contains_key(&key) {
+            // Bound growth; dropped clients just lose idle conns/cookies
+            // for sources not used recently enough to be re-created.
+            let drop_keys: Vec<String> = clients.keys().take(clients.len() / 2).cloned().collect();
+            for k in drop_keys { clients.remove(&k); }
+        }
+        clients.insert(key, client.clone());
         Ok(client)
     }
 }
@@ -1873,8 +2001,8 @@ pub struct Engine {
 }
 
 /// Max pages followed for ruleToc.nextTocUrl / ruleContent.nextContentUrl.
-const MAX_TOC_PAGES: usize = 20;
-const MAX_CONTENT_PAGES: usize = 10;
+const MAX_TOC_PAGES: usize = 100;
+const MAX_CONTENT_PAGES: usize = 50;
 /// A successful login is reused for this long before re-logging in.
 const LOGIN_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -1925,7 +2053,7 @@ impl Engine {
         t0: std::time::Instant,
         allow_login_retry: bool,
     ) -> Result<(u16, String)> {
-        let (status, body) = self.fetch_raw(source, spec, kind, force_refresh, logs, t0).await?;
+        let (status, body) = self.fetch_raw(source, spec, kind, force_refresh, allow_login_retry, logs, t0).await?;
         if (status == 401 || status == 403) && allow_login_retry && !source.login_url.is_empty() {
             logs.push(LogEntry { level: "info".into(), module: "login".into(), msg: format!("{status} for {}, trying loginUrl", spec.url), ms: t0.elapsed().as_millis() as u64 });
             // Force a real re-login: with force=false, `login` short-circuits
@@ -1936,7 +2064,7 @@ impl Engine {
             match self.login(source, true, &mut *logs, t0).await {
                 Ok((true, _)) => {
                     logs.push(LogEntry { level: "info".into(), module: "login".into(), msg: "login ok, retrying request".into(), ms: t0.elapsed().as_millis() as u64 });
-                    let (status2, body2) = self.fetch_raw(source, spec, kind, force_refresh, &mut *logs, t0).await?;
+                    let (status2, body2) = self.fetch_raw(source, spec, kind, true, true, &mut *logs, t0).await?;
                     return self.check_status(status2, body2, &spec.url);
                 }
                 Ok((false, out)) => logs.push(LogEntry { level: "warn".into(), module: "login".into(), msg: format!("login check failed ({out})"), ms: t0.elapsed().as_millis() as u64 }),
@@ -2058,14 +2186,32 @@ impl Engine {
         spec: &RequestSpec,
         kind: CacheKind,
         force_refresh: bool,
+        use_cache: bool,
         logs: &mut Vec<LogEntry>,
         t0: std::time::Instant,
     ) -> Result<(u16, String)> {
-        let cache_key = match &spec.body {
-            Some(b) => format!("{} {} {}", spec.method, spec.url, b),
-            None => format!("{} {}", spec.method, spec.url),
-        };
-        if !force_refresh {
+        // Cache key is scoped to the source (id + cookie jar + header
+        // hash): two sources hitting the same URL with different
+        // login state must not serve each other's pages. Headers are
+        // hashed so cookie values never land in the cache table.
+        // `use_cache=false` (login, picker, download) neither reads
+        // nor writes — a force-refresh there must not poison the
+        // source cache with a login page.
+        let mut header_material = source.header.clone();
+        for (k, v) in &spec.headers {
+            header_material.push_str(k);
+            header_material.push_str(v);
+        }
+        let cache_key = format!(
+            "{}|jar={}|h={:016x}|{} {} {}",
+            source.id,
+            source.enabled_cookie_jar,
+            crate::cache::fnv1a_64(&header_material),
+            spec.method,
+            spec.url,
+            spec.body.as_deref().unwrap_or(""),
+        );
+        if use_cache && !force_refresh {
             if let Some(body) = self.cache.get(kind, &cache_key).await {
                 logs.push(LogEntry { level: "info".into(), module: "crawl".into(), msg: format!("cache hit {}", spec.url), ms: t0.elapsed().as_millis() as u64 });
                 return Ok((200, body));
@@ -2141,7 +2287,7 @@ impl Engine {
             self.breaker.record_success(&domain);
         }
         logs.push(LogEntry { level: "info".into(), module: "http".into(), msg: format!("{status} {} ({} bytes)", spec.url, body.len()), ms: t0.elapsed().as_millis() as u64 });
-        if status < 400 {
+        if use_cache && status < 400 {
             self.cache.put(kind, &cache_key, &body).await;
         }
         Ok((status, body))
@@ -2185,7 +2331,7 @@ impl Engine {
             .await
             .map_err(|e| anyhow!("login task: {e}"))??;
         logs.push(LogEntry { level: "info".into(), module: "login".into(), msg: format!("{} {}", spec.method, spec.url), ms: t0.elapsed().as_millis() as u64 });
-        let (status, body) = self.fetch_raw(source, &spec, CacheKind::Search, true, &mut *logs, t0).await?;
+        let (status, body) = self.fetch_raw(source, &spec, CacheKind::Search, true, false, &mut *logs, t0).await?;
         // loginUi: fill the login form with JS (minimal document shim)
         // and submit it; the submit response is what loginCheckJs sees.
         let (status, body) = if source.login_ui.trim().is_empty() {
@@ -2206,7 +2352,7 @@ impl Engine {
             .ok_or_else(|| anyhow!("loginUi did not submit a form (no <form> on the login page, or the script never clicked/submitted)"))?;
             logs.push(LogEntry { level: "info".into(), module: "login".into(), msg: format!("loginUi submit {} {}", submit.method, submit.url), ms: t0.elapsed().as_millis() as u64 });
             let form_spec = crate::source::RequestSpec { url: submit.url, method: submit.method, body: submit.body, headers: vec![], charset: None };
-            self.fetch_raw(source, &form_spec, CacheKind::Search, true, &mut *logs, t0).await?
+            self.fetch_raw(source, &form_spec, CacheKind::Search, true, false, &mut *logs, t0).await?
         };
         let check = if source.login_check_js.trim().is_empty() {
             String::new()
@@ -2222,7 +2368,9 @@ impl Engine {
             check.trim().eq_ignore_ascii_case("true")
         };
         if ok {
-            crate::rw_write_or_poisoned(&self.login_state).insert(source.id.clone(), std::time::Instant::now());
+            let mut state = crate::rw_write_or_poisoned(&self.login_state);
+            state.retain(|_, at| at.elapsed() < LOGIN_TTL);
+            state.insert(source.id.clone(), std::time::Instant::now());
             logs.push(LogEntry { level: "info".into(), module: "login".into(), msg: "login ok".into(), ms: t0.elapsed().as_millis() as u64 });
         } else {
             logs.push(LogEntry { level: "warn".into(), module: "login".into(), msg: format!("login check failed (output: {check:?})"), ms: t0.elapsed().as_millis() as u64 });
@@ -2251,6 +2399,81 @@ impl Engine {
 
     /// Fetch an explore (discovery) page: exploreUrl + ruleExplore, same
     /// extraction as search. `page` is the {page} value (usually 1).
+    /// Parse a request-rule template off the async runtime.
+    async fn parse_spec(&self, source: &SourceDef, template: &str, keyword: &str, page: i64) -> std::result::Result<RequestSpec, String> {
+        let (template, js_lib, keyword) = (template.to_string(), source.js_lib.clone(), keyword.to_string());
+        let base_url = source.base_url();
+        match tokio::task::spawn_blocking(move || parse_request_rule(&template, &base_url, &keyword, page, &js_lib)).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("blocking task: {e}")),
+        }
+    }
+
+    /// Shared next-page following loop for run_toc / run_content.
+    /// Hitting the page cap with a next URL still pending is an
+    /// error, not a silent truncation (a truncated TOC published as
+    /// complete could never be completed by later update checks).
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_paged<T, F>(
+        &self,
+        source: &SourceDef,
+        start_url: &str,
+        kind: CacheKind,
+        force_refresh: bool,
+        max_pages: usize,
+        label: &str,
+        rule: Value,
+        logs: &mut Vec<LogEntry>,
+        t0: std::time::Instant,
+        extract: F,
+    ) -> std::result::Result<(Vec<T>, Vec<String>, Option<u16>, Option<String>), String>
+    where
+        T: Send + 'static,
+        F: Fn(&str, &Value, &Url, &str) -> Result<(Vec<T>, String, Vec<String>)> + Send + Sync + 'static,
+    {
+        let extract = std::sync::Arc::new(extract);
+        let mut all: Vec<T> = Vec::new();
+        let mut all_js: Vec<String> = Vec::new();
+        let mut raw_status: Option<u16> = None;
+        let mut raw_body_truncated: Option<String> = None;
+        let mut url = start_url.to_string();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for page_no in 1..=max_pages {
+            if !seen.insert(url.clone()) {
+                logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("{label} next url repeats, stopping"), ms: t0.elapsed().as_millis() as u64 });
+                return Ok((all, all_js, raw_status, raw_body_truncated));
+            }
+            let spec = RequestSpec { url: url.clone(), method: "GET".into(), body: None, headers: vec![], charset: None };
+            let (status, body) = self.fetch_spec(source, &spec, kind, force_refresh, logs, t0, true).await.map_err(|e| e.to_string())?;
+            if raw_status.is_none() {
+                raw_status = Some(status);
+                raw_body_truncated = Some(body.chars().take(8192).collect());
+            }
+            let page_base = Url::parse(&url).unwrap_or_else(|_| source.base_url());
+            let (rule2, js_lib, extract2) = (rule.clone(), source.js_lib.clone(), extract.clone());
+            let extracted = tokio::task::spawn_blocking(move || extract2(&body, &rule2, &page_base, &js_lib)).await;
+            match extracted {
+                Ok(Ok((items, next, js_out))) => {
+                    logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("{label} page {page_no}: extracted {} items", items.len()), ms: t0.elapsed().as_millis() as u64 });
+                    all.extend(items);
+                    all_js.extend(js_out);
+                    let next = next.trim().to_string();
+                    if next.is_empty() || next == url {
+                        return Ok((all, all_js, raw_status, raw_body_truncated));
+                    }
+                    if page_no == max_pages {
+                        return Err(format!("{label} exceeds {max_pages} pages (next: {next}); refusing truncated result"));
+                    }
+                    url = next;
+                }
+                Ok(Err(e)) => return Err(format!("extract: {e}")),
+                Err(e) => return Err(format!("blocking task: {e}")),
+            }
+        }
+        Ok((all, all_js, raw_status, raw_body_truncated))
+    }
+
     pub async fn run_explore(&self, source: &SourceDef, page: i64, force_refresh: bool) -> TestResult {
         let t0 = std::time::Instant::now();
         let mut logs = vec![];
@@ -2258,12 +2481,9 @@ impl Engine {
             return TestResult::fail(logs, "source has no exploreUrl".into(), t0);
         }
         self.maybe_login(source, &mut logs, t0).await;
-        let (template, js_lib) = (source.explore_url.clone(), source.js_lib.clone());
-        let base_url = source.base_url();
-        let spec = match tokio::task::spawn_blocking(move || parse_request_rule(&template, &base_url, "", page, &js_lib)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return TestResult::fail(logs, format!("bad explore url: {e}"), t0),
-            Err(e) => return TestResult::fail(logs, format!("blocking task: {e}"), t0),
+        let spec = match self.parse_spec(source, &source.explore_url.clone(), "", page).await {
+            Ok(s) => s,
+            Err(e) => return TestResult::fail(logs, format!("bad explore url: {e}"), t0),
         };
         let base = match Url::parse(&spec.url) {
             Ok(u) => u,
@@ -2308,13 +2528,9 @@ impl Engine {
         let mut first_page: Option<(String, String)> = None;
         for p in 0..max_pages {
             let page = start_page + p;
-            let keyword_owned = keyword.to_string();
-            let (template, js_lib) = (source.search_url.clone(), source.js_lib.clone());
-            let base_url = source.base_url();
-            let spec = match tokio::task::spawn_blocking(move || parse_request_rule(&template, &base_url, &keyword_owned, page, &js_lib)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => return TestResult::fail(logs, format!("bad search url: {e}"), t0),
-                Err(e) => return TestResult::fail(logs, format!("blocking task: {e}"), t0),
+            let spec = match self.parse_spec(source, &source.search_url.clone(), keyword, page).await {
+                Ok(s) => s,
+                Err(e) => return TestResult::fail(logs, format!("bad search url: {e}"), t0),
             };
             let base = match Url::parse(&spec.url) {
                 Ok(u) => u,
@@ -2375,46 +2591,13 @@ impl Engine {
             return TestResult::fail(logs, format!("bad book url: {book_url}"), t0);
         }
         self.maybe_login(source, &mut logs, t0).await;
-        let mut all: Vec<ChapterHit> = Vec::new();
-        let mut all_js: Vec<String> = Vec::new();
-        let mut raw_status: Option<u16> = None;
-        let mut raw_body_truncated: Option<String> = None;
-        let mut url = book_url.to_string();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for page_no in 1..=MAX_TOC_PAGES {
-            if !seen.insert(url.clone()) {
-                logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: "toc next url repeats, stopping".into(), ms: t0.elapsed().as_millis() as u64 });
-                break;
+        match self.fetch_paged(source, book_url, CacheKind::Toc, force_refresh, MAX_TOC_PAGES, "toc", source.rule_toc.clone(), &mut logs, t0, extract_toc_page).await {
+            Ok((all, all_js, raw_status, raw_body)) => {
+                logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("extracted {} chapters", all.len()), ms: t0.elapsed().as_millis() as u64 });
+                TestResult::ok(serde_json::to_value(&all).unwrap_or(Value::Null), all_js, raw_status, raw_body, logs, t0)
             }
-            let spec = RequestSpec { url: url.clone(), method: "GET".into(), body: None, headers: vec![], charset: None };
-            let (status, body) = match self.fetch_spec(source, &spec, CacheKind::Toc, force_refresh, &mut logs, t0, true).await {
-                Ok(v) => v,
-                Err(e) => return TestResult::fail(logs, e.to_string(), t0),
-            };
-            if raw_status.is_none() {
-                raw_status = Some(status);
-                raw_body_truncated = Some(body.chars().take(8192).collect());
-            }
-            let page_base = Url::parse(&url).unwrap_or_else(|_| Url::parse(book_url).unwrap());
-            let (rule, js_lib) = (source.rule_toc.clone(), source.js_lib.clone());
-            let extracted = tokio::task::spawn_blocking(move || extract_toc_page(&body, &rule, &page_base, &js_lib)).await;
-            match extracted {
-                Ok(Ok((chapters, next, js_out))) => {
-                    logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("toc page {page_no}: extracted {} chapters", chapters.len()), ms: t0.elapsed().as_millis() as u64 });
-                    all.extend(chapters);
-                    all_js.extend(js_out);
-                    let next = next.trim().to_string();
-                    if next.is_empty() || next == url {
-                        break;
-                    }
-                    url = next;
-                }
-                Ok(Err(e)) => return TestResult::fail(logs, format!("extract: {e}"), t0),
-                Err(e) => return TestResult::fail(logs, format!("blocking task: {e}"), t0),
-            }
+            Err(e) => TestResult::fail(logs, e, t0),
         }
-        logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("extracted {} chapters", all.len()), ms: t0.elapsed().as_millis() as u64 });
-        TestResult::ok(serde_json::to_value(&all).unwrap_or(Value::Null), all_js, raw_status, raw_body_truncated, logs, t0)
     }
 
     /// Fetch the chapter, following ruleContent.nextContentUrl up to
@@ -2427,46 +2610,13 @@ impl Engine {
             return TestResult::fail(logs, format!("bad chapter url: {chapter_url}"), t0);
         }
         self.maybe_login(source, &mut logs, t0).await;
-        let mut all: Vec<Paragraph> = Vec::new();
-        let mut all_js: Vec<String> = Vec::new();
-        let mut raw_status: Option<u16> = None;
-        let mut raw_body_truncated: Option<String> = None;
-        let mut url = chapter_url.to_string();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for page_no in 1..=MAX_CONTENT_PAGES {
-            if !seen.insert(url.clone()) {
-                logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: "content next url repeats, stopping".into(), ms: t0.elapsed().as_millis() as u64 });
-                break;
+        match self.fetch_paged(source, chapter_url, CacheKind::Content, force_refresh, MAX_CONTENT_PAGES, "content", source.rule_content.clone(), &mut logs, t0, extract_content_page).await {
+            Ok((all, all_js, raw_status, raw_body)) => {
+                logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("extracted {} paragraphs", all.len()), ms: t0.elapsed().as_millis() as u64 });
+                TestResult::ok(serde_json::to_value(&all).unwrap_or(Value::Null), all_js, raw_status, raw_body, logs, t0)
             }
-            let spec = RequestSpec { url: url.clone(), method: "GET".into(), body: None, headers: vec![], charset: None };
-            let (status, body) = match self.fetch_spec(source, &spec, CacheKind::Content, force_refresh, &mut logs, t0, true).await {
-                Ok(v) => v,
-                Err(e) => return TestResult::fail(logs, e.to_string(), t0),
-            };
-            if raw_status.is_none() {
-                raw_status = Some(status);
-                raw_body_truncated = Some(body.chars().take(8192).collect());
-            }
-            let page_base = Url::parse(&url).unwrap_or_else(|_| Url::parse(chapter_url).unwrap());
-            let (rule, js_lib) = (source.rule_content.clone(), source.js_lib.clone());
-            let extracted = tokio::task::spawn_blocking(move || extract_content_page(&body, &rule, &page_base, &js_lib)).await;
-            match extracted {
-                Ok(Ok((paras, next, js_out))) => {
-                    logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("content page {page_no}: extracted {} paragraphs", paras.len()), ms: t0.elapsed().as_millis() as u64 });
-                    all.extend(paras);
-                    all_js.extend(js_out);
-                    let next = next.trim().to_string();
-                    if next.is_empty() || next == url {
-                        break;
-                    }
-                    url = next;
-                }
-                Ok(Err(e)) => return TestResult::fail(logs, format!("extract: {e}"), t0),
-                Err(e) => return TestResult::fail(logs, format!("blocking task: {e}"), t0),
-            }
+            Err(e) => TestResult::fail(logs, e, t0),
         }
-        logs.push(LogEntry { level: "info".into(), module: "search".into(), msg: format!("extracted {} paragraphs", all.len()), ms: t0.elapsed().as_millis() as u64 });
-        TestResult::ok(serde_json::to_value(&all).unwrap_or(Value::Null), all_js, raw_status, raw_body_truncated, logs, t0)
     }
 }
 
