@@ -63,7 +63,14 @@ const App: Component = () => {
   const [dark, setDark] = createSignal(
     (localStorage.getItem("shuku.ui.theme") ?? localStorage.getItem("legado.ui.theme") ?? "dark") === "dark",
   );
-  const onHash = () => setRoute(parseHash());
+  const onHash = () => {
+    const next = parseHash();
+    setRoute(next);
+    // 离开阅读页（或切到任何非阅读页）回到顶部：阅读器的滚动位置
+    // 会带进书库页，搜索框被 sticky 顶栏盖住。阅读页内部定位由
+    // Reader 自己管，不在这里动。
+    if (next.name !== "read") window.scrollTo(0, 0);
+  };
   const [online, setOnline] = createSignal(navigator.onLine);
 
   // 全部监听收进一个 onMount，对应清理放一起：hash 路由、online/offline
