@@ -459,7 +459,7 @@ async fn process_download(sched: &Arc<Scheduler>, task_id: &str, payload: &serde
     let plugin_sem = Arc::new(tokio::sync::Semaphore::new(1));
     let mut set: tokio::task::JoinSet<(usize, Result<crate::download::FetchedPage>)> = tokio::task::JoinSet::new();
     for (i, item) in items.into_iter().enumerate() {
-        let sem = if item.pixiv.is_some() || item.cool18.is_some() { plugin_sem.clone() } else { web_sem.clone() };
+        let sem = if item.pixiv.is_some() || item.cool18.is_some() || item.sis001.is_some() { plugin_sem.clone() } else { web_sem.clone() };
         let engine = sched.engine.clone();
         let spec = spec.clone();
         let cookie = pixiv_cookie.clone();

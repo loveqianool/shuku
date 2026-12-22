@@ -65,6 +65,8 @@ pub struct PreviewRow {
     pub page_count: usize,
     /// Set for cool18 chapters: thread id.
     pub cool18: Option<String>,
+    /// Set for sis001 chapters: "tid:page:pid".
+    pub sis001: Option<String>,
 }
 
 impl Default for PreviewRow {
@@ -85,6 +87,7 @@ impl Default for PreviewRow {
             pages: Vec::new(),
             page_count: 0,
             cool18: None,
+            sis001: None,
         }
     }
 }

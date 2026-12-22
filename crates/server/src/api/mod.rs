@@ -956,6 +956,7 @@ fn web_preview_row(url: &str, fetched: crate::download::FetchedPage) -> crate::p
         pages: Vec::new(),
         page_count: 1,
         cool18: None,
+        sis001: None,
     }
 }
 
@@ -1013,6 +1014,14 @@ async fn download_preview(
                     rows: vec![PreviewRow::failed(u, e.to_string())],
                 }),
             }
+        } else if let Some(tid) = crate::sis001::parse_sis001_url(u) {
+            match crate::sis001::resolve(&s.engine, &tid).await {
+                Ok(gs) => groups.extend(gs),
+                Err(e) => groups.push(PreviewGroup {
+                    name: String::new(),
+                    rows: vec![PreviewRow::failed(u, e.to_string())],
+                }),
+            }
         } else {
             web_urls.push(u.clone());
         }
@@ -1025,6 +1034,7 @@ async fn download_preview(
                 title: String::new(),
                 pixiv: None,
                 cool18: None,
+                sis001: None,
             })
             .collect();
         let results =
@@ -1057,12 +1067,13 @@ async fn download_preview(
         for ri in 0..groups[gi].rows.len() {
             let key = {
                 let r = &groups[gi].rows[ri];
-                match (&r.pixiv, &r.cool18) {
-                    (Some(px), _) => format!("pixiv:{}", px.novel_id),
-                    (None, Some(tid)) => {
+                match (&r.pixiv, &r.cool18, &r.sis001) {
+                    (Some(px), _, _) => format!("pixiv:{}", px.novel_id),
+                    (None, Some(tid), _) => {
                         format!("cool18:{}:{tid}", cool18_bbs(&r.url))
                     }
-                    (None, None) => continue,
+                    (None, None, Some(r)) => format!("sis001:{r}"),
+                    (None, None, None) => continue,
                 }
             };
             match seen.get(&key) {
@@ -1112,6 +1123,8 @@ pub struct FetchOneReq {
     pub pixiv: Option<crate::pixiv::PixivItem>,
     #[serde(default)]
     pub cool18: Option<String>,
+    #[serde(default)]
+    pub sis001: Option<String>,
 }
 
 /// Lazy-load one preview chapter's full text + page split. Preview
@@ -1143,8 +1156,14 @@ async fn download_fetch_one(
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
     }
+    if let Some(r) = &req.sis001 {
+        let row = crate::sis001::fetch_one_row(&s.engine, r)
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        return Ok(Json(serde_json::to_value(row).unwrap_or(Value::Null)));
+    }
     let spec = crate::download::ExtractSpec { selector: req.selector, regex: req.regex }.normalized();
-    let item = crate::download::DownloadItem { url: req.url.clone(), title: String::new(), pixiv: None, cool18: None };
+    let item = crate::download::DownloadItem { url: req.url.clone(), title: String::new(), pixiv: None, cool18: None, sis001: None };
     let fetched = crate::download::fetch_and_extract(&s.engine, &item, &spec, &cookie)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;

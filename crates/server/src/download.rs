@@ -452,6 +452,9 @@ pub struct DownloadItem {
     /// Set for cool18 chapters: thread id (bbs taken from the URL).
     #[serde(default)]
     pub cool18: Option<String>,
+    /// Set for sis001 chapters: "tid:page:pid".
+    #[serde(default)]
+    pub sis001: Option<String>,
 }
 
 /// One subtitle section inside a file: an optional subtitle heading
@@ -608,6 +611,10 @@ pub(crate) fn cool18_cache_key(bbs: &str, tid: &str) -> String {
     format!("cool18:{bbs}:{tid}")
 }
 
+pub(crate) fn sis001_cache_key(r: &str) -> String {
+    format!("sis001:{r}")
+}
+
 fn cache_key(url: &str, spec: &ExtractSpec) -> String {
     format!(
         "{url}\0{}\0{}",
@@ -658,20 +665,22 @@ pub async fn fetch_and_extract(
     pixiv_cookie: &str,
 ) -> Result<FetchedPage> {
     let url = &item.url;
-    let key = match (&item.pixiv, &item.cool18) {
-        (Some(px), _) => pixiv_cache_key(pixiv_cookie, &px.novel_id, px.page),
-        (None, Some(tid)) => cool18_cache_key(&crate::cool18::bbs_of(url), tid),
-        (None, None) => cache_key(url, spec),
+    let key = match (&item.pixiv, &item.cool18, &item.sis001) {
+        (Some(px), _, _) => pixiv_cache_key(pixiv_cookie, &px.novel_id, px.page),
+        (None, Some(tid), _) => cool18_cache_key(&crate::cool18::bbs_of(url), tid),
+        (None, None, Some(r)) => sis001_cache_key(r),
+        (None, None, None) => cache_key(url, spec),
     };
     if let Some(page) = cache_get(&key) {
         return Ok(FetchedPage { page, cached: true });
     }
-    let page = match (&item.pixiv, &item.cool18) {
-        (Some(px), _) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
-        (None, Some(tid)) => {
+    let page = match (&item.pixiv, &item.cool18, &item.sis001) {
+        (Some(px), _, _) => crate::pixiv::fetch_item(engine, pixiv_cookie, px).await?,
+        (None, Some(tid), _) => {
             crate::cool18::fetch_item(engine, &crate::cool18::bbs_of(url), tid).await?
         }
-        (None, None) => {
+        (None, None, Some(r)) => crate::sis001::fetch_item(engine, r).await?,
+        (None, None, None) => {
             let (status, html) = engine.fetch_url(url, None).await?;
             if !(200..300).contains(&status) {
                 return Err(anyhow!("链接返回 HTTP {status}，不是可下载的正文页"));
@@ -702,10 +711,11 @@ pub async fn fetch_many(
     let mut uniq: Vec<DownloadItem> = Vec::new();
     let mut mapping: Vec<usize> = Vec::with_capacity(items.len());
     for item in &items {
-        let key = match (&item.pixiv, &item.cool18) {
-            (Some(px), _) => format!("pixiv:{}:{:?}", px.novel_id, px.page),
-            (None, Some(tid)) => format!("cool18:{}:{tid}", crate::cool18::bbs_of(&item.url)),
-            (None, None) => item.url.clone(),
+        let key = match (&item.pixiv, &item.cool18, &item.sis001) {
+            (Some(px), _, _) => format!("pixiv:{}:{:?}", px.novel_id, px.page),
+            (None, Some(tid), _) => format!("cool18:{}:{tid}", crate::cool18::bbs_of(&item.url)),
+            (None, None, Some(r)) => format!("sis001:{r}"),
+            (None, None, None) => item.url.clone(),
         };
         let idx = *uniq_index.entry(key).or_insert_with(|| {
             uniq.push(item.clone());
@@ -909,6 +919,7 @@ mod tests {
             title: String::new(),
             pixiv: None,
             cool18: None,
+            sis001: None,
         };
         let file = DownloadFile {
             filename: "书".into(),
