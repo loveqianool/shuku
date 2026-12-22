@@ -236,7 +236,6 @@ const Download: Component = () => {
           regex: spec.regex || undefined,
           pixiv: row.pixiv,
           cool18: row.cool18,
-          sis001: row.sis001,
         });
         const now = locateRow(row);
         if (now) {
@@ -659,7 +658,6 @@ const Download: Component = () => {
                         title: prefix() + r.editTitle.trim(),
                         pixiv: r.pixiv,
                         cool18: r.cool18,
-                        sis001: r.sis001,
                       },
                     ]
                   : [];
@@ -757,7 +755,7 @@ const Download: Component = () => {
         <textarea
           class="download-links"
           rows={5}
-          placeholder={"贴小说链接，一行一个，可多个。\n普通网页、Pixiv 系列/单篇/作者页、cool18 搜索页/帖子、sis001 帖子"}
+          placeholder={"贴小说链接，一行一个，可多个。\n普通网页、Pixiv 系列/单篇/作者页、cool18 搜索页/帖子"}
           value={links()}
           onInput={(e) => setLinks(e.currentTarget.value)}
         />

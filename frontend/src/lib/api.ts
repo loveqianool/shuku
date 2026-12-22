@@ -346,7 +346,6 @@ export const api = {
     regex?: string;
     pixiv?: PixivItemRef | null;
     cool18?: string | null;
-    sis001?: string | null;
   }) =>
     req<DownloadPreviewItem>(
       "/api/download/fetch-one",
@@ -387,7 +386,6 @@ export interface DownloadPreviewItem {
   pages: DownloadPreviewPage[];
   page_count: number;
   cool18: string | null;
-  sis001: string | null;
 }
 
 export interface DownloadPreviewPage {
@@ -415,7 +413,6 @@ export interface DownloadJobReq {
         title: string;
         pixiv?: PixivItemRef | null;
         cool18?: string | null;
-        sis001?: string | null;
       }[];
     }[];
   }[];

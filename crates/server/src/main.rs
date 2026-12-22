@@ -5,7 +5,6 @@ mod config;
 mod db;
 mod download;
 mod cool18;
-mod sis001;
 mod pixiv;
 mod jsonpath;
 mod login_ui;
