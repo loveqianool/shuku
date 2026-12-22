@@ -94,7 +94,7 @@ const App: Component = () => {
 
   return (
     <div class="app">
-      <Show when={route().name !== "read" || readerChrome()}>
+      <Show when={route().name !== "read"}>
       <nav class="nav" classList={{ "nav-overlay": route().name === "read" }}>
         <a href="#/" class={route().name === "books" ? "brand active" : "brand"}>📚 书库</a>
         <a href="#/recent" class={route().name === "recent" ? "active" : ""}>最近阅读</a>

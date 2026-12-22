@@ -34,6 +34,7 @@ export interface RecentBook extends Book {
 export interface ChapterMeta {
   idx: number;
   title: string;
+  char_count?: number;
 }
 
 export interface Paragraph {

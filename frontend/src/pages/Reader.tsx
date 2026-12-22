@@ -631,19 +631,33 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
     if (scrollRaf !== undefined) cancelAnimationFrame(scrollRaf);
   });
 
-  // 全书进度（0..100）：章节序号 + 本章内滚动进度。
-  const bookPct = () => {
-    const n = toc().length;
-    if (n === 0) return 0;
-    return ((idx() + scrollFrac()) / n) * 100;
+  // 全书进度按字数加权（空章/短章不占百分比，滑杆位置≈文本位置）；
+  // 字数未知（缓存书）时退回按章等权。
+  const chapterWeights = () => {
+    const list = toc();
+    const weights = list.map((c) => Math.max(0, c.char_count ?? 0));
+    const total = weights.reduce((a, b) => a + b, 0);
+    return total > 0 ? { weights, total } : { weights: list.map(() => 1), total: list.length };
   };
-  // 全书百分比 → {target 章序号, frac 章内位置 0..1}。
-  // pos = pct/100*n 是“章序号 + 章内位置”的连续值，不取整即不按章跳。
+  const bookPct = () => {
+    const { weights, total } = chapterWeights();
+    if (total === 0) return 0;
+    let before = 0;
+    for (let i = 0; i < idx() && i < weights.length; i++) before += weights[i];
+    return ((before + (weights[idx()] ?? 0) * scrollFrac()) / total) * 100;
+  };
+  // 全书百分比 → {target 章序号, frac 章内位置 0..1}（按字数定位）。
   const pctToChapterPos = (pct: number) => {
-    const n = toc().length;
-    const pos = Math.min(n - 0.0001, Math.max(0, (pct / 100) * n));
-    const target = Math.min(n - 1, Math.floor(pos));
-    return { target, frac: pos - target };
+    const { weights, total } = chapterWeights();
+    const n = weights.length;
+    let pos = (Math.min(100, Math.max(0, pct)) / 100) * total;
+    for (let i = 0; i < n; i++) {
+      if (pos < weights[i] || i === n - 1) {
+        return { target: i, frac: weights[i] > 0 ? Math.min(1, pos / weights[i]) : 0 };
+      }
+      pos -= weights[i];
+    }
+    return { target: 0, frac: 0 };
   };
   // 竖向全书滑杆拖动：按全书百分比连续定位，不按章节跳。
   // 落到目标章的对应位置，而不是章首；同章时只滚动。
@@ -708,7 +722,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
   const onContentPointerMove = (e: PointerEvent) => {
     if (Math.abs(e.clientX - pressX) > 10 || Math.abs(e.clientY - pressY) > 10) pressMoved = true;
   };
-  // 点正文切换顶栏/底栏显隐（拖动选词时不切换，免得干扰批注；点按一定切换）。
+  // 点正文只切换底栏显隐，不显示顶栏（拖动选词时不切换）。
   const toggleChrome = () => {
     if (pressMoved) return;
     window.getSelection()?.removeAllRanges();
@@ -838,13 +852,6 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
 
   return (
     <div class="reader">
-      <Show when={showChrome()}>
-        <div class="reader-bar" style={{ top: `${navH()}px` }}>
-          <a href="#/">‹ 书库</a>
-          <strong>{book()?.title ?? "…"}</strong>
-          <span class="muted">第 {idx() + 1} 章 / 共 {toc().length} 章</span>
-        </div>
-      </Show>
 
       {/* 搜索面板：fixed 悬浮层（不是文档流）。以前是文档流里的普通 .card，
           插在正文最上面：读到深处点搜索时面板在文档顶，focus() 滚上去会
@@ -1126,6 +1133,7 @@ const Reader: Component<{ bookId: string; initialIdx: number }> = (props) => {
       <Show when={showChrome()}>
         <div class="reader-bottombar">
           <div class="bar-actions">
+            <a href="#/" class="bar-back">‹ 书库</a>
             <button onClick={() => { setPanel(null); setPanel(null); setPanel(panel() === "toc" ? null : "toc"); }}>📑 目录</button>
             <button onClick={openSearch}>🔍 搜索</button>
             <button onClick={() => { setPanel(null); setPanel(null); setPanel(panel() === "settings" ? null : "settings"); }}>⚙️ 设置</button>

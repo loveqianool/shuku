@@ -162,6 +162,10 @@ pub struct ChapterRow {
     pub book_id: String,
     pub idx: i64,
     pub title: String,
+    /// Chapter text length in chars (0 = unknown); weights the
+    /// reader's whole-book progress slider.
+    #[serde(default)]
+    pub char_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +298,7 @@ impl Database {
                     ("sources", "subscription_updated_at", "INTEGER NOT NULL DEFAULT 0"),
                     ("scan_tasks", "result", "TEXT NOT NULL DEFAULT ''"),
                     ("crawl_tasks", "result", "TEXT NOT NULL DEFAULT ''"),
+                    ("chapters", "char_count", "INTEGER NOT NULL DEFAULT 0"),
                 ] {
                     let exists: bool = c
                         .query_row(
@@ -472,7 +477,7 @@ impl Database {
     pub async fn upsert_books_batch(
         &self,
         books: Vec<BookRow>,
-        chapters: Vec<(String, Vec<String>)>,
+        chapters: Vec<(String, Vec<(String, i64)>)>,
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         self.call_db(move |c| {
@@ -582,7 +587,7 @@ impl Database {
     }
 
     // ---------- chapters ----------
-    pub async fn replace_chapters(&self, book_id: &str, titles: &[String]) -> Result<()> {
+    pub async fn replace_chapters(&self, book_id: &str, titles: &[(String, i64)]) -> Result<()> {
         let book_id = book_id.to_string();
         let titles = titles.to_vec();
         let now = chrono::Utc::now().timestamp();
@@ -601,10 +606,10 @@ impl Database {
         let limit = page_size.max(1);
         self.call_db(move |c| {
                 let total: i64 = c.query_row("SELECT COUNT(*) FROM chapters WHERE book_id=?1", params![book_id], |r| r.get(0))?;
-                let mut stmt = c.prepare("SELECT book_id, idx, title FROM chapters WHERE book_id=?1 ORDER BY idx LIMIT ?2 OFFSET ?3")?;
+                let mut stmt = c.prepare("SELECT book_id, idx, title, char_count FROM chapters WHERE book_id=?1 ORDER BY idx LIMIT ?2 OFFSET ?3")?;
                 let rows = stmt
                     .query_map(params![book_id, limit, offset], |r| {
-                        Ok(ChapterRow { book_id: r.get(0)?, idx: r.get(1)?, title: r.get(2)? })
+                        Ok(ChapterRow { book_id: r.get(0)?, idx: r.get(1)?, title: r.get(2)?, char_count: r.get(3)? })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok((rows, total))
@@ -1736,14 +1741,14 @@ fn exec_upsert_book(c: &rusqlite::Connection, b: &BookRow) -> rusqlite::Result<(
 fn replace_chapters_tx(
     tx: &rusqlite::Transaction,
     book_id: &str,
-    titles: &[String],
+    titles: &[(String, i64)],
     now: i64,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM chapters WHERE book_id=?1", params![book_id])?;
-    for (i, t) in titles.iter().enumerate() {
+    for (i, (t, chars)) in titles.iter().enumerate() {
         tx.execute(
-            "INSERT INTO chapters(book_id, idx, title, created_at) VALUES(?1,?2,?3,?4)",
-            params![book_id, i as i64, t, now],
+            "INSERT INTO chapters(book_id, idx, title, char_count, created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![book_id, i as i64, t, chars, now],
         )?;
     }
     Ok(())
@@ -2168,7 +2173,7 @@ mod tests {
             db.upsert_book(&mk(id, t, a, n)).await.unwrap();
         }
         // Chapters + a bookmark on book 1, to prove the cascade.
-        db.replace_chapters("1", &["第一章".to_string()]).await.unwrap();
+        db.replace_chapters("1", &[("第一章".to_string(), 100)]).await.unwrap();
         db.add_bookmark("1", 0, 0, "").await.unwrap();
         let groups = db.duplicate_groups().await.unwrap();
         assert_eq!(groups.len(), 1, "only 修仙传/忘语 is duplicated");

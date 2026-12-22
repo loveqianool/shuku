@@ -3096,7 +3096,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let titles: Vec<String> = (0..n).map(|i| format!("第{}章", i + 1)).collect();
+        let titles: Vec<(String, i64)> = (0..n).map(|i| (format!("第{}章", i + 1), 0)).collect();
         db.replace_chapters(&book_id, &titles).await.unwrap();
         let dir = data_dir.join("chapters").join(&book_id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3250,7 +3250,7 @@ mod tests {
             status: "ok".into(), chapter_count: 2, created_at: now, updated_at: now,
             source_id: source.id.clone(), has_update: false, last_update_check: 0, cover_mime: String::new(),
         }).await.unwrap();
-        db.replace_chapters(&book_id, &["第一章".to_string(), "第二章".to_string()]).await.unwrap();
+        db.replace_chapters(&book_id, &[("第一章".to_string(), 0), ("第二章".to_string(), 0)]).await.unwrap();
         let dir = data_dir.join("chapters").join(&book_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("0.txt"), "第一章正文。").unwrap();

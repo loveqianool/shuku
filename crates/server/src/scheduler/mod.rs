@@ -509,7 +509,7 @@ async fn process_crawl_task(sched: &Arc<Scheduler>, task: &crate::db::TaskRow) -
     let book_title = payload.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let author = payload.get("author").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let indexed = fetch_chapter_texts(sched, &source, &book_id, &chapters).await?;
-    let titles: Vec<String> = chapters.iter().map(|c| c.name.clone()).collect();
+    let titles: Vec<(String, i64)> = chapters.iter().map(|c| (c.name.clone(), 0)).collect();
     let now = chrono::Utc::now().timestamp();
     // Index first, then publish the DB row (same reason as the scanner).
     let book_id_num: u64 = book_id.parse().context("cached book id is not numeric")?;
@@ -798,7 +798,7 @@ pub(crate) async fn process_change_source(
     // fetch_chapter_texts swapped the temp dir into place atomically, so
     // the live directory already holds exactly the new chapters (no stale
     // files from a longer old TOC to clean up).
-    let titles: Vec<String> = chapters.iter().map(|c| c.name.clone()).collect();
+    let titles: Vec<(String, i64)> = chapters.iter().map(|c| (c.name.clone(), 0)).collect();
     let id_num: u64 = book_id.parse().context("book id is not numeric")?;
     let search = sched.search.clone();
     let (t, a) = (book.title.clone(), book.author.clone());
@@ -1070,8 +1070,11 @@ pub(crate) async fn process_check_update(sched: &Arc<Scheduler>, book_id: &str) 
     // fetched prefix is added: failed chapters stay out of the list and
     // out of chapter_count, so the next check retries them.
     let (old_titles, _) = sched.db.list_chapters(&book.id, 1, 100_000).await?;
-    let mut titles: Vec<String> = old_titles.into_iter().map(|c| c.title).collect();
-    titles.extend(chapters.iter().skip(existing).take(fetched).map(|c| c.name.clone()));
+    let mut titles: Vec<(String, i64)> =
+        old_titles.into_iter().map(|c| (c.title, c.char_count)).collect();
+    titles.extend(
+        chapters.iter().skip(existing).take(fetched).map(|c| (c.name.clone(), 0)),
+    );
     let id_num: u64 = book.id.parse().context("book id is not numeric")?;
     let search = sched.search.clone();
     let (t, a) = (book.title.clone(), book.author.clone());

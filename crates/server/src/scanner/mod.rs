@@ -79,7 +79,7 @@ struct PublishItem {
     size: i64,
     /// Total chapter text bytes (for the batch byte cap).
     bytes: usize,
-    titles: Vec<String>,
+    titles: Vec<(String, i64)>,
     chapter_tuples: Vec<(String, String)>,
     /// (bytes, mime) of the epub cover, if the epub declares one.
     cover: Option<(Vec<u8>, String)>,
@@ -165,7 +165,7 @@ async fn publish_batch(
             )
         })
         .collect();
-    let chaps: Vec<(String, Vec<String>)> =
+    let chaps: Vec<(String, Vec<(String, i64)>)> =
         batch.iter().map(|item| (item.id.clone(), item.titles.clone())).collect();
     if let Err(e) = db.upsert_books_batch(rows, chaps).await {
         error!(target: "scan", books = batch.len(), "batch upsert: {e}");
@@ -199,7 +199,7 @@ async fn parse_one_file(
     };
     match parsed {
         Ok(parsed) => {
-            let titles: Vec<String> = parsed.chapters.iter().map(|c| c.title.clone()).collect();
+            let titles: Vec<(String, i64)> = parsed.chapters.iter().map(|c| (c.title.clone(), c.text.chars().count() as i64)).collect();
             let chapter_tuples: Vec<(String, String)> = parsed
                 .chapters
                 .iter()
@@ -680,7 +680,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         for (id_num, title, author, _source, chapters) in &books {
             let id = id_num.to_string();
-            let titles: Vec<String> = chapters.iter().map(|c| c.0.clone()).collect();
+            let titles: Vec<(String, i64)> = chapters.iter().map(|c| (c.0.clone(), c.1.chars().count() as i64)).collect();
             db.upsert_book(&BookRow {
                 id: id.clone(),
                 title: title.clone(),

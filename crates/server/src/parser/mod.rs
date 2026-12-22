@@ -384,7 +384,7 @@ static CHAPTER_RE: LazyLock<Regex> = LazyLock::new(|| {
     // bodies use for their piece headings; the 目录 listing at the head of
     // the same file uses the bare "第01篇" form instead.
     Regex::new(
-                r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]]|0\d{2,3}(?:[^\d\s]|\s|$))",
+                r"(?m)^\s*(第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑]|第\d+[章卷回节集部篇辑]|卷[一二三四五六七八九十百千\d\s]+|序[章言]?|楔子|引子|前言|后记|尾声|番外[^\n]{0,40}|Chapter\s+\d+[^\n]{0,40}|CHAPTER\s+\d+[^\n]{0,40}|[【\[]第[一二三四五六七八九十百千零〇两0123456789\s]+[章卷回节集部篇辑][】\]]|【[^\n】]{1,40}】[（(]\d+(?:[-~—]\d+)?[）)]|0\d{2,3}(?:[^\d\s]|\s|$))",
     )
     .unwrap()
 });
@@ -481,6 +481,35 @@ fn leading_toc_block(lines: &[&str]) -> Option<(usize, usize, bool)> {
 /// chapter text) instead of one near-empty chapter per listing line — and
 /// instead of being dropped outright. A bare 目录 marker with no listing
 /// after it is still just dropped (see leading_toc_block).
+/// Chapter title for a heading line, if it is one. Whole line when
+/// short, else just the heading marker. Zero-padded numeric headings
+/// (001/002…) only count on a short line; a long line starting with
+/// digits is content.
+fn heading_title(line: &str) -> Option<String> {
+    let m = CHAPTER_RE.find(line)?;
+    let heading = m.as_str().trim();
+    let numeric = heading.starts_with('0')
+        && heading.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
+    if numeric && line.trim().chars().count() >= 60 {
+        return None;
+    }
+    let title = if line.trim().chars().count() < 60 {
+        line.trim()
+    } else {
+        heading
+    };
+    if heading.chars().count() > 1 && title.chars().count() < 60 {
+        Some(title.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_numeric_or_bracket(title: &str) -> bool {
+    title.starts_with('【')
+        || (title.starts_with('0') && title.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+}
+
 pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut cur_title: Option<String> = None;
@@ -509,24 +538,49 @@ pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
             }
         }
         let line = lines[idx];
-        idx += 1;
-        if let Some(m) = CHAPTER_RE.find(line) {
-            let heading = m.as_str().trim().to_string();
-            // Zero-padded numeric headings (001/002…) only count on a
-            // short line; a long line starting with digits is content.
-            let numeric = heading.chars().next().is_some_and(|c| c == '0')
-                && heading.chars().nth(1).is_some_and(|c| c.is_ascii_digit());
-            if numeric && line.trim().chars().count() >= 60 {
+        if let Some(title) = heading_title(line) {
+            // A dense run of headings with no body between them, inside
+            // a chapter, is an index listing the author pasted into the
+            // post (e.g. 【书名】（14）…【书名】（3）at the head of chapter
+            // 1-2): keep the whole run as body text of the current
+            // chapter instead of spawning empty chapters.
+            if cur_title.is_some() {
+                let mut run_end = idx;
+                let mut run = 0;
+                while run_end < lines.len() {
+                    if lines[run_end].trim().is_empty() {
+                        run_end += 1;
+                    } else if heading_title(lines[run_end]).is_some() {
+                        run += 1;
+                        run_end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if run >= 4 {
+                    for l in &lines[idx..run_end] {
+                        cur_lines.push(l);
+                    }
+                    idx = run_end;
+                    continue;
+                }
+            }
+            idx += 1;
+            // Empty chapter: heading immediately followed by another
+            // heading (001标题 then bare 001, no body between). The
+            // second heading is redundant — demote it to body text so
+            // the body lands under the first title. Only for numeric /
+            // bracketed headings; 卷→章 sequences keep both.
+            let cur_empty = cur_lines.iter().all(|l| l.trim().is_empty());
+            if cur_title.is_some()
+                && cur_empty
+                && (is_numeric_or_bracket(cur_title.as_deref().unwrap_or(""))
+                    || is_numeric_or_bracket(&title))
+            {
                 cur_lines.push(line);
                 continue;
             }
-            // Title: whole line when short, else just the heading marker.
-            let title = if line.trim().chars().count() < 60 {
-                line.trim().to_string()
-            } else {
-                heading.clone()
-            };
-            if heading.chars().count() > 1 && title.chars().count() < 60 {
+            {
                 if let Some(t) = cur_title.take() {
                     chapters.push(Chapter { title: t, text: cur_lines.join("\n") });
                     cur_lines.clear();
@@ -538,6 +592,7 @@ pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
                 continue;
             }
         }
+        idx += 1;
         cur_lines.push(line);
     }
     if let Some(t) = cur_title {
@@ -850,6 +905,32 @@ mod tests {
         assert!(chs[0].text.contains("番外：甲的番外"));
         assert!(chs[0].text.contains("第三辑：丙"));
         assert!(chs[2].text.contains("正文一"));
+    }
+
+    #[test]
+    fn splits_bracketed_numbered_headings_and_index_cluster() {
+        // 【书名】（N）headings; the index cluster inside chapter 1-2
+        // (headings with no body between) stays body text.
+        let text = "【女友小彤-大学篇】（1-2）作者：承恩\n【女友小彤-大学篇】（1-2）\n作者：承恩\n【女友小彤-大学篇】（14）\n【女友小彤-大学篇】（13）\n【女友小彤-大学篇】（12）\n【女友小彤-大学篇】（11）\n正文一。\n【女友小彤-大学篇】（3）作者：承恩\n正文三。\n【女友小彤-大学篇】（4）作者：承恩\n正文四。\n";
+        let chs = split_txt_chapters(text);
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "【女友小彤-大学篇】（1-2）作者：承恩",
+                "【女友小彤-大学篇】（3）作者：承恩",
+                "【女友小彤-大学篇】（4）作者：承恩"
+            ]
+        );
+        assert!(chs[0].text.contains("正文一"));
+    }
+
+    #[test]
+    fn empty_numeric_chapter_demotes_next_heading() {
+        let chs = split_txt_chapters("001假装废物丈夫\n\n001\n正文。\n002 调教\n正文二。\n");
+        let titles: Vec<&str> = chs.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["001假装废物丈夫", "002 调教"]);
+        assert!(chs[0].text.contains("001\n正文"));
     }
 
     #[test]
