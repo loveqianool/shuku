@@ -708,6 +708,16 @@ pub fn split_txt_chapters(text: &str) -> Vec<Chapter> {
 
 /// Decode raw bytes with chardetng auto-detection (UTF-8 / GBK / Big5 ...).
 pub fn decode_bytes(bytes: &[u8]) -> String {
+    // Mostly-UTF-8 files with a few stray bad bytes (truncated chars at
+    // section joins in downloaded txts) make chardetng guess
+    // windows-1252 and mojibake the whole book. If lossy UTF-8 has
+    // almost no replacements, it is UTF-8; GBK/Big5 text lossy-decoded
+    // as UTF-8 is full of replacements, so this does not steal those.
+    let lossy = String::from_utf8_lossy(bytes);
+    let replacements = lossy.matches('\u{fffd}').count();
+    if replacements == 0 || replacements * 1000 < lossy.chars().count() {
+        return lossy.trim_start_matches('\u{feff}').to_string();
+    }
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(bytes, true);
     let enc = detector.guess(None, true);
@@ -1119,6 +1129,16 @@ mod tests {
         assert!(s.contains("第一章"), "decoded: {s}");
         let chs = split_txt_chapters(&s);
         assert_eq!(chs.len(), 1);
+    }
+
+    #[test]
+    fn utf8_with_stray_bad_bytes_stays_utf8() {
+        let mut bytes = "第一章 开始\n正文。".repeat(200).into_bytes();
+        bytes.extend_from_slice(&[0xe5, 0x92]); // truncated char
+        bytes.extend_from_slice("第二章 继续\n正文。".repeat(200).as_bytes());
+        let s = decode_bytes(&bytes);
+        assert!(s.contains("第一章"), "decoded head: {}", &s[..60.min(s.len())]);
+        assert!(s.contains("第二章"));
     }
 
     #[test]

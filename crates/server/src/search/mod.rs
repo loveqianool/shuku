@@ -24,8 +24,9 @@ use tracing::info;
 /// numeric headings (001/002). 8: 【书名】（N）headings, empty-chapter
 /// merge, index-cluster demotion, chapter char counts. 9: bare-word
 /// headings (序/前言/…) need a boundary, short index clusters keep a
-/// unique final heading as a real chapter.
-pub const INDEX_VERSION: i64 = 9;
+/// unique final heading as a real chapter. 10: mostly-UTF-8 txt
+/// with stray bad bytes decodes as UTF-8, not windows-1252.
+pub const INDEX_VERSION: i64 = 10;
 
 /// Highlight `<b>` → `<em>` in a tantivy snippet (the frontend styles
 /// `<em>`; tantivy emits `<b>`).
